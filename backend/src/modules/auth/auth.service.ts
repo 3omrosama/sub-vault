@@ -61,11 +61,13 @@ export function setAuthCookies(
   tokens: { accessToken: string; refreshToken: string; csrfToken: string }
 ): void {
   const refreshMaxAgeMs = env.REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000;
+  const accessSameSite = env.COOKIE_SAME_SITE ?? 'lax';
+  const refreshSameSite = env.COOKIE_SAME_SITE === 'none' ? 'none' : (env.COOKIE_SAME_SITE ?? 'strict');
 
   res.cookie(ACCESS_COOKIE_NAME, tokens.accessToken, {
     httpOnly: true,
     secure: env.COOKIE_SECURE,
-    sameSite: 'lax',
+    sameSite: accessSameSite,
     path: '/',
     maxAge: env.ACCESS_TOKEN_TTL_SECONDS * 1000,
   });
@@ -73,7 +75,7 @@ export function setAuthCookies(
   res.cookie(REFRESH_COOKIE_NAME, tokens.refreshToken, {
     httpOnly: true,
     secure: env.COOKIE_SECURE,
-    sameSite: 'strict',
+    sameSite: refreshSameSite,
     path: '/api/v1/auth',
     maxAge: refreshMaxAgeMs,
   });
@@ -81,29 +83,32 @@ export function setAuthCookies(
   res.cookie(CSRF_COOKIE_NAME, tokens.csrfToken, {
     httpOnly: false,
     secure: env.COOKIE_SECURE,
-    sameSite: 'lax',
+    sameSite: accessSameSite,
     path: '/',
     maxAge: refreshMaxAgeMs,
   });
 }
 
 export function clearAuthCookies(res: Response, env: AppEnv): void {
+  const accessSameSite = env.COOKIE_SAME_SITE ?? 'lax';
+  const refreshSameSite = env.COOKIE_SAME_SITE === 'none' ? 'none' : (env.COOKIE_SAME_SITE ?? 'strict');
+
   res.clearCookie(ACCESS_COOKIE_NAME, {
     httpOnly: true,
     secure: env.COOKIE_SECURE,
-    sameSite: 'lax',
+    sameSite: accessSameSite,
     path: '/',
   });
   res.clearCookie(REFRESH_COOKIE_NAME, {
     httpOnly: true,
     secure: env.COOKIE_SECURE,
-    sameSite: 'strict',
+    sameSite: refreshSameSite,
     path: '/api/v1/auth',
   });
   res.clearCookie(CSRF_COOKIE_NAME, {
     httpOnly: false,
     secure: env.COOKIE_SECURE,
-    sameSite: 'lax',
+    sameSite: accessSameSite,
     path: '/',
   });
 }

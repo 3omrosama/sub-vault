@@ -1,77 +1,312 @@
-import { createInitialSeedData } from '../data/seedData';
-import { SubVaultDatabase } from '../types/subvault';
+import {
+  AppSettings,
+  AuthUser,
+  Category,
+  CurrencyCode,
+  InvoiceAttachment,
+  LegacyImportSummary,
+  PaymentMethod,
+  PaymentRecord,
+  Provider,
+  RenewalEvent,
+  Subscription,
+  SubVaultDatabase,
+  WorkspaceSummary,
+} from '../types/subvault';
+import { apiDownloadBlob, apiRequest } from './apiClient';
 
-const STORAGE_KEY = 'subvault_db_v1';
+const LEGACY_STORAGE_KEY = 'subvault_db_v1';
+const LEGACY_MIGRATED_KEY = 'subvault_db_v1_migrated';
 
-/**
- * REST-ready repository interface.
- * Swap LocalStorageRepository with RestApiRepository when connecting to a backend API
- * without changing UI components or context logic.
- */
-export interface ISubVaultRepository {
-  loadDatabase(): SubVaultDatabase;
-  saveDatabase(db: SubVaultDatabase): void;
-  resetToDemo(): SubVaultDatabase;
-  exportJson(db: SubVaultDatabase): string;
-  parseBackupJson(raw: string): SubVaultDatabase;
+export interface AuthSessionPayload {
+  user: AuthUser;
+  workspaces: WorkspaceSummary[];
+  activeWorkspaceId: string | null;
 }
 
-class LocalStorageSubVaultRepository implements ISubVaultRepository {
-  loadDatabase(): SubVaultDatabase {
+export function createEmptyDatabase(overrides?: Partial<AppSettings>): SubVaultDatabase {
+  const today = new Date().toISOString().slice(0, 10);
+  return {
+    schemaVersion: 1,
+    subscriptions: [],
+    providers: [],
+    categories: [],
+    paymentMethods: [],
+    paymentRecords: [],
+    renewalEvents: [],
+    readNotificationIds: [],
+    dismissedNotificationIds: [],
+    settings: {
+      language: 'en',
+      theme: 'dark',
+      defaultCurrency: 'USD',
+      workspaceName: 'SubVault',
+      defaultReminderDays: [30, 14, 7, 3, 1],
+      exchangeRates: {
+        enabled: false,
+        baseCurrency: 'USD',
+        ratesPerUSD: { USD: 1, EUR: 0.92, EGP: 48.5, SAR: 3.75, GBP: 0.79 },
+        lastUpdated: today,
+      },
+      sidebarCollapsed: false,
+      ...overrides,
+    },
+  };
+}
+
+/**
+ * Legacy browser storage helper used ONLY to detect and safely migrate pre-existing
+ * `subvault_db_v1` records from localStorage into PostgreSQL once.
+ * Live application state and authentication never read from or write to localStorage.
+ */
+export const legacyLocalStorageHelper = {
+  readLegacyDatabase(): SubVaultDatabase | null {
+    if (typeof window === 'undefined') return null;
     try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (!raw) {
-        const seed = createInitialSeedData();
-        this.saveDatabase(seed);
-        return seed;
-      }
+      const raw = window.localStorage.getItem(LEGACY_STORAGE_KEY);
+      if (!raw) return null;
       const parsed = JSON.parse(raw) as Partial<SubVaultDatabase>;
-      const fallback = createInitialSeedData();
-      // Merge safely so schema additions never break persisted sessions
+      if (!parsed || !Array.isArray(parsed.subscriptions) || !Array.isArray(parsed.providers)) {
+        return null;
+      }
+      if (parsed.subscriptions.length === 0 && parsed.providers.length === 0) {
+        return null;
+      }
+      const empty = createEmptyDatabase();
       return {
-        schemaVersion: parsed.schemaVersion ?? fallback.schemaVersion,
-        subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : fallback.subscriptions,
-        providers: Array.isArray(parsed.providers) ? parsed.providers : fallback.providers,
-        categories: Array.isArray(parsed.categories) ? parsed.categories : fallback.categories,
-        paymentMethods: Array.isArray(parsed.paymentMethods) ? parsed.paymentMethods : fallback.paymentMethods,
-        paymentRecords: Array.isArray(parsed.paymentRecords) ? parsed.paymentRecords : fallback.paymentRecords,
-        renewalEvents: Array.isArray(parsed.renewalEvents) ? parsed.renewalEvents : fallback.renewalEvents,
+        schemaVersion: parsed.schemaVersion ?? 1,
+        subscriptions: parsed.subscriptions,
+        providers: parsed.providers,
+        categories: Array.isArray(parsed.categories) ? parsed.categories : [],
+        paymentMethods: Array.isArray(parsed.paymentMethods) ? parsed.paymentMethods : [],
+        paymentRecords: Array.isArray(parsed.paymentRecords) ? parsed.paymentRecords : [],
+        renewalEvents: Array.isArray(parsed.renewalEvents) ? parsed.renewalEvents : [],
         readNotificationIds: Array.isArray(parsed.readNotificationIds) ? parsed.readNotificationIds : [],
         dismissedNotificationIds: Array.isArray(parsed.dismissedNotificationIds)
           ? parsed.dismissedNotificationIds
           : [],
         settings: {
-          ...fallback.settings,
+          ...empty.settings,
           ...(parsed.settings || {}),
           exchangeRates: {
-            ...fallback.settings.exchangeRates,
+            ...empty.settings.exchangeRates,
             ...(parsed.settings?.exchangeRates || {}),
             ratesPerUSD: {
-              ...fallback.settings.exchangeRates.ratesPerUSD,
+              ...empty.settings.exchangeRates.ratesPerUSD,
               ...(parsed.settings?.exchangeRates?.ratesPerUSD || {}),
             },
           },
         },
       };
     } catch {
-      const seed = createInitialSeedData();
-      this.saveDatabase(seed);
-      return seed;
+      return null;
     }
-  }
+  },
 
-  saveDatabase(db: SubVaultDatabase): void {
+  markMigratedOrDismissed(): void {
+    if (typeof window === 'undefined') return;
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
-    } catch (error) {
-      console.error('SubVault storage persistence error:', error);
+      const existing = window.localStorage.getItem(LEGACY_STORAGE_KEY);
+      if (existing) {
+        window.localStorage.setItem(LEGACY_MIGRATED_KEY, new Date().toISOString());
+        window.localStorage.removeItem(LEGACY_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore browser storage quota errors
     }
+  },
+};
+
+export interface ISubVaultRepository {
+  getMe(): Promise<AuthSessionPayload>;
+  login(email: string, password: string): Promise<AuthSessionPayload>;
+  register(input: {
+    email: string;
+    password: string;
+    fullName: string;
+    preferredLanguage?: 'en' | 'ar';
+    preferredTheme?: 'dark' | 'light';
+  }): Promise<AuthSessionPayload>;
+  logout(): Promise<void>;
+
+  switchWorkspace(workspaceId: string): Promise<{ activeWorkspaceId: string }>;
+  createWorkspace(name: string, defaultCurrency: CurrencyCode): Promise<WorkspaceSummary>;
+
+  fetchWorkspaceState(workspaceId: string): Promise<SubVaultDatabase>;
+  exportJson(db: SubVaultDatabase): string;
+  parseBackupJson(raw: string): SubVaultDatabase;
+  importBackup(
+    workspaceId: string,
+    payload: SubVaultDatabase,
+    allowDuplicatePayload?: boolean
+  ): Promise<{ ok: boolean; summary: LegacyImportSummary }>;
+
+  createSubscription(
+    workspaceId: string,
+    payload: Omit<Subscription, 'id' | 'createdAt' | 'updatedAt' | 'archived'>
+  ): Promise<{
+    subscription: Subscription;
+    renewalEvent: RenewalEvent;
+    paymentRecord: PaymentRecord | null;
+  }>;
+  updateSubscription(
+    workspaceId: string,
+    id: string,
+    updates: Partial<Subscription>
+  ): Promise<{ subscription: Subscription; renewalEvent: RenewalEvent | null }>;
+  duplicateSubscription(
+    workspaceId: string,
+    id: string
+  ): Promise<{ subscription: Subscription; renewalEvent: RenewalEvent }>;
+  archiveSubscription(workspaceId: string, id: string, archived: boolean): Promise<Subscription>;
+  cancelSubscription(
+    workspaceId: string,
+    id: string
+  ): Promise<{ subscription: Subscription; renewalEvent: RenewalEvent }>;
+  reactivateSubscription(
+    workspaceId: string,
+    id: string
+  ): Promise<{ subscription: Subscription; renewalEvent: RenewalEvent }>;
+  deleteSubscription(workspaceId: string, id: string): Promise<void>;
+  recordRenewalPayment(
+    workspaceId: string,
+    subscriptionId: string,
+    payload: {
+      paidDate: string;
+      amount: number;
+      taxAndFees: number;
+      invoiceNumber: string;
+      paymentMethodId: string;
+      notes: string;
+      customNextRenewalDate?: string;
+    }
+  ): Promise<{
+    subscription: Subscription;
+    paymentRecord: PaymentRecord;
+    renewalEvent: RenewalEvent;
+  }>;
+  adjustRenewalDate(
+    workspaceId: string,
+    subscriptionId: string,
+    newDate: string,
+    reason: string
+  ): Promise<{ subscription: Subscription; renewalEvent: RenewalEvent }>;
+
+  uploadSubscriptionAttachment(
+    workspaceId: string,
+    subscriptionId: string,
+    payload: { fileName: string; mimeType: string; dataBase64: string }
+  ): Promise<InvoiceAttachment>;
+  deleteAttachment(workspaceId: string, attachmentId: string): Promise<void>;
+  downloadAttachmentBlob(downloadUrl: string): Promise<Blob>;
+
+  createProvider(
+    workspaceId: string,
+    data: Omit<Provider, 'id' | 'createdAt'>
+  ): Promise<Provider>;
+  updateProvider(
+    workspaceId: string,
+    id: string,
+    updates: Partial<Provider>
+  ): Promise<Provider>;
+  deleteProvider(workspaceId: string, id: string): Promise<void>;
+
+  createCategory(
+    workspaceId: string,
+    data: Omit<Category, 'id' | 'isDefault'>
+  ): Promise<Category>;
+  updateCategory(
+    workspaceId: string,
+    id: string,
+    updates: Partial<Category>
+  ): Promise<Category>;
+  deleteCategory(
+    workspaceId: string,
+    id: string
+  ): Promise<{ deleted: boolean; reassignedToCategoryId: string }>;
+
+  createPaymentMethod(
+    workspaceId: string,
+    data: Omit<PaymentMethod, 'id' | 'createdAt'>
+  ): Promise<PaymentMethod>;
+  updatePaymentMethod(
+    workspaceId: string,
+    id: string,
+    updates: Partial<PaymentMethod>
+  ): Promise<PaymentMethod>;
+  deletePaymentMethod(workspaceId: string, id: string): Promise<void>;
+
+  markNotificationRead(workspaceId: string, id: string): Promise<void>;
+  markAllNotificationsRead(workspaceId: string): Promise<void>;
+  dismissNotification(workspaceId: string, id: string): Promise<void>;
+
+  updateSettings(
+    workspaceId: string,
+    updates: Partial<AppSettings>
+  ): Promise<AppSettings>;
+}
+
+class RestApiSubVaultRepository implements ISubVaultRepository {
+  async getMe(): Promise<AuthSessionPayload> {
+    const res = await apiRequest<{ data: AuthSessionPayload }>('/api/v1/auth/me');
+    return res.data;
   }
 
-  resetToDemo(): SubVaultDatabase {
-    const seed = createInitialSeedData();
-    this.saveDatabase(seed);
-    return seed;
+  async login(email: string, password: string): Promise<AuthSessionPayload> {
+    const res = await apiRequest<{ data: AuthSessionPayload }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: { email, password },
+      skipRefresh: true,
+    });
+    return res.data;
+  }
+
+  async register(input: {
+    email: string;
+    password: string;
+    fullName: string;
+    preferredLanguage?: 'en' | 'ar';
+    preferredTheme?: 'dark' | 'light';
+  }): Promise<AuthSessionPayload> {
+    const res = await apiRequest<{ data: AuthSessionPayload }>('/api/v1/auth/register', {
+      method: 'POST',
+      body: input,
+      skipRefresh: true,
+    });
+    return res.data;
+  }
+
+  async logout(): Promise<void> {
+    await apiRequest('/api/v1/auth/logout', {
+      method: 'POST',
+      skipRefresh: true,
+    });
+  }
+
+  async switchWorkspace(workspaceId: string): Promise<{ activeWorkspaceId: string }> {
+    const res = await apiRequest<{ data: { activeWorkspaceId: string } }>(
+      `/api/v1/workspaces/${workspaceId}/switch`,
+      { method: 'POST' }
+    );
+    return res.data;
+  }
+
+  async createWorkspace(
+    name: string,
+    defaultCurrency: CurrencyCode
+  ): Promise<WorkspaceSummary> {
+    const res = await apiRequest<{ data: WorkspaceSummary }>('/api/v1/workspaces', {
+      method: 'POST',
+      body: { name, defaultCurrency },
+    });
+    return res.data;
+  }
+
+  async fetchWorkspaceState(workspaceId: string): Promise<SubVaultDatabase> {
+    const res = await apiRequest<{ data: SubVaultDatabase }>(
+      `/api/v1/workspaces/${workspaceId}/state`
+    );
+    return res.data;
   }
 
   exportJson(db: SubVaultDatabase): string {
@@ -83,13 +318,13 @@ class LocalStorageSubVaultRepository implements ISubVaultRepository {
     if (!parsed || !Array.isArray(parsed.subscriptions) || !Array.isArray(parsed.providers)) {
       throw new Error('Invalid SubVault backup file format.');
     }
-    const fallback = createInitialSeedData();
-    const merged: SubVaultDatabase = {
+    const empty = createEmptyDatabase();
+    return {
       schemaVersion: parsed.schemaVersion ?? 1,
       subscriptions: parsed.subscriptions,
       providers: parsed.providers,
-      categories: Array.isArray(parsed.categories) ? parsed.categories : fallback.categories,
-      paymentMethods: Array.isArray(parsed.paymentMethods) ? parsed.paymentMethods : fallback.paymentMethods,
+      categories: Array.isArray(parsed.categories) ? parsed.categories : [],
+      paymentMethods: Array.isArray(parsed.paymentMethods) ? parsed.paymentMethods : [],
       paymentRecords: Array.isArray(parsed.paymentRecords) ? parsed.paymentRecords : [],
       renewalEvents: Array.isArray(parsed.renewalEvents) ? parsed.renewalEvents : [],
       readNotificationIds: Array.isArray(parsed.readNotificationIds) ? parsed.readNotificationIds : [],
@@ -97,21 +332,335 @@ class LocalStorageSubVaultRepository implements ISubVaultRepository {
         ? parsed.dismissedNotificationIds
         : [],
       settings: {
-        ...fallback.settings,
+        ...empty.settings,
         ...(parsed.settings || {}),
         exchangeRates: {
-          ...fallback.settings.exchangeRates,
+          ...empty.settings.exchangeRates,
           ...(parsed.settings?.exchangeRates || {}),
           ratesPerUSD: {
-            ...fallback.settings.exchangeRates.ratesPerUSD,
+            ...empty.settings.exchangeRates.ratesPerUSD,
             ...(parsed.settings?.exchangeRates?.ratesPerUSD || {}),
           },
         },
       },
     };
-    this.saveDatabase(merged);
-    return merged;
+  }
+
+  async importBackup(
+    workspaceId: string,
+    payload: SubVaultDatabase,
+    allowDuplicatePayload = false
+  ): Promise<{ ok: boolean; summary: LegacyImportSummary }> {
+    const res = await apiRequest<{ data: { ok: boolean; summary: LegacyImportSummary } }>(
+      `/api/v1/workspaces/${workspaceId}/import`,
+      {
+        method: 'POST',
+        body: { ...payload, allowDuplicatePayload },
+      }
+    );
+    return res.data;
+  }
+
+  async createSubscription(
+    workspaceId: string,
+    payload: Omit<Subscription, 'id' | 'createdAt' | 'updatedAt' | 'archived'>
+  ) {
+    const { invoiceAttachment: _ignored, ...dto } = payload;
+    const res = await apiRequest<{
+      data: {
+        subscription: Subscription;
+        renewalEvent: RenewalEvent;
+        paymentRecord: PaymentRecord | null;
+      };
+    }>(`/api/v1/workspaces/${workspaceId}/subscriptions`, {
+      method: 'POST',
+      body: {
+        ...dto,
+        paymentMethodId: dto.paymentMethodId || null,
+        lastPaymentDate: dto.lastPaymentDate || '',
+        accountUsername: dto.accountUsername || null,
+      },
+    });
+    return res.data;
+  }
+
+  async updateSubscription(
+    workspaceId: string,
+    id: string,
+    updates: Partial<Subscription>
+  ) {
+    const { invoiceAttachment: _ignored, id: _subId, createdAt: _c, updatedAt: _u, ...dto } = updates;
+    const res = await apiRequest<{
+      data: { subscription: Subscription; renewalEvent: RenewalEvent | null };
+    }>(`/api/v1/workspaces/${workspaceId}/subscriptions/${id}`, {
+      method: 'PATCH',
+      body: {
+        ...dto,
+        ...(dto.paymentMethodId !== undefined ? { paymentMethodId: dto.paymentMethodId || null } : {}),
+        ...(dto.accountUsername !== undefined ? { accountUsername: dto.accountUsername || null } : {}),
+      },
+    });
+    return res.data;
+  }
+
+  async duplicateSubscription(workspaceId: string, id: string) {
+    const res = await apiRequest<{
+      data: { subscription: Subscription; renewalEvent: RenewalEvent };
+    }>(`/api/v1/workspaces/${workspaceId}/subscriptions/${id}/duplicate`, {
+      method: 'POST',
+    });
+    return res.data;
+  }
+
+  async archiveSubscription(workspaceId: string, id: string, archived: boolean) {
+    const res = await apiRequest<{ data: Subscription }>(
+      `/api/v1/workspaces/${workspaceId}/subscriptions/${id}/archive`,
+      {
+        method: 'POST',
+        body: { archived },
+      }
+    );
+    return res.data;
+  }
+
+  async cancelSubscription(workspaceId: string, id: string) {
+    const res = await apiRequest<{
+      data: { subscription: Subscription; renewalEvent: RenewalEvent };
+    }>(`/api/v1/workspaces/${workspaceId}/subscriptions/${id}/cancel`, {
+      method: 'POST',
+    });
+    return res.data;
+  }
+
+  async reactivateSubscription(workspaceId: string, id: string) {
+    const res = await apiRequest<{
+      data: { subscription: Subscription; renewalEvent: RenewalEvent };
+    }>(`/api/v1/workspaces/${workspaceId}/subscriptions/${id}/reactivate`, {
+      method: 'POST',
+    });
+    return res.data;
+  }
+
+  async deleteSubscription(workspaceId: string, id: string): Promise<void> {
+    await apiRequest(`/api/v1/workspaces/${workspaceId}/subscriptions/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async recordRenewalPayment(
+    workspaceId: string,
+    subscriptionId: string,
+    payload: {
+      paidDate: string;
+      amount: number;
+      taxAndFees: number;
+      invoiceNumber: string;
+      paymentMethodId: string;
+      notes: string;
+      customNextRenewalDate?: string;
+    }
+  ) {
+    const res = await apiRequest<{
+      data: {
+        subscription: Subscription;
+        paymentRecord: PaymentRecord;
+        renewalEvent: RenewalEvent;
+      };
+    }>(`/api/v1/workspaces/${workspaceId}/subscriptions/${subscriptionId}/payments`, {
+      method: 'POST',
+      body: {
+        ...payload,
+        paymentMethodId: payload.paymentMethodId || null,
+      },
+    });
+    return res.data;
+  }
+
+  async adjustRenewalDate(
+    workspaceId: string,
+    subscriptionId: string,
+    newDate: string,
+    reason: string
+  ) {
+    const res = await apiRequest<{
+      data: { subscription: Subscription; renewalEvent: RenewalEvent };
+    }>(`/api/v1/workspaces/${workspaceId}/subscriptions/${subscriptionId}/adjust-renewal`, {
+      method: 'POST',
+      body: { newDate, reason },
+    });
+    return res.data;
+  }
+
+  async uploadSubscriptionAttachment(
+    workspaceId: string,
+    subscriptionId: string,
+    payload: { fileName: string; mimeType: string; dataBase64: string }
+  ): Promise<InvoiceAttachment> {
+    const res = await apiRequest<{ data: InvoiceAttachment }>(
+      `/api/v1/workspaces/${workspaceId}/subscriptions/${subscriptionId}/attachments`,
+      {
+        method: 'POST',
+        body: payload,
+      }
+    );
+    return res.data;
+  }
+
+  async deleteAttachment(workspaceId: string, attachmentId: string): Promise<void> {
+    await apiRequest(`/api/v1/workspaces/${workspaceId}/attachments/${attachmentId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async downloadAttachmentBlob(downloadUrl: string): Promise<Blob> {
+    return apiDownloadBlob(downloadUrl);
+  }
+
+  async createProvider(
+    workspaceId: string,
+    data: Omit<Provider, 'id' | 'createdAt'>
+  ): Promise<Provider> {
+    const res = await apiRequest<{ data: Provider }>(
+      `/api/v1/workspaces/${workspaceId}/providers`,
+      {
+        method: 'POST',
+        body: {
+          ...data,
+          categoryId: data.categoryId || null,
+        },
+      }
+    );
+    return res.data;
+  }
+
+  async updateProvider(
+    workspaceId: string,
+    id: string,
+    updates: Partial<Provider>
+  ): Promise<Provider> {
+    const res = await apiRequest<{ data: Provider }>(
+      `/api/v1/workspaces/${workspaceId}/providers/${id}`,
+      {
+        method: 'PATCH',
+        body: updates,
+      }
+    );
+    return res.data;
+  }
+
+  async deleteProvider(workspaceId: string, id: string): Promise<void> {
+    await apiRequest(`/api/v1/workspaces/${workspaceId}/providers/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async createCategory(
+    workspaceId: string,
+    data: Omit<Category, 'id' | 'isDefault'>
+  ): Promise<Category> {
+    const res = await apiRequest<{ data: Category }>(
+      `/api/v1/workspaces/${workspaceId}/categories`,
+      {
+        method: 'POST',
+        body: data,
+      }
+    );
+    return res.data;
+  }
+
+  async updateCategory(
+    workspaceId: string,
+    id: string,
+    updates: Partial<Category>
+  ): Promise<Category> {
+    const res = await apiRequest<{ data: Category }>(
+      `/api/v1/workspaces/${workspaceId}/categories/${id}`,
+      {
+        method: 'PATCH',
+        body: updates,
+      }
+    );
+    return res.data;
+  }
+
+  async deleteCategory(
+    workspaceId: string,
+    id: string
+  ): Promise<{ deleted: boolean; reassignedToCategoryId: string }> {
+    const res = await apiRequest<{
+      data: { deleted: boolean; reassignedToCategoryId: string };
+    }>(`/api/v1/workspaces/${workspaceId}/categories/${id}`, {
+      method: 'DELETE',
+    });
+    return res.data;
+  }
+
+  async createPaymentMethod(
+    workspaceId: string,
+    data: Omit<PaymentMethod, 'id' | 'createdAt'>
+  ): Promise<PaymentMethod> {
+    const res = await apiRequest<{ data: PaymentMethod }>(
+      `/api/v1/workspaces/${workspaceId}/payment-methods`,
+      {
+        method: 'POST',
+        body: data,
+      }
+    );
+    return res.data;
+  }
+
+  async updatePaymentMethod(
+    workspaceId: string,
+    id: string,
+    updates: Partial<PaymentMethod>
+  ): Promise<PaymentMethod> {
+    const res = await apiRequest<{ data: PaymentMethod }>(
+      `/api/v1/workspaces/${workspaceId}/payment-methods/${id}`,
+      {
+        method: 'PATCH',
+        body: updates,
+      }
+    );
+    return res.data;
+  }
+
+  async deletePaymentMethod(workspaceId: string, id: string): Promise<void> {
+    await apiRequest(`/api/v1/workspaces/${workspaceId}/payment-methods/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async markNotificationRead(workspaceId: string, id: string): Promise<void> {
+    await apiRequest(`/api/v1/workspaces/${workspaceId}/notifications/${id}/read`, {
+      method: 'POST',
+    });
+  }
+
+  async markAllNotificationsRead(workspaceId: string): Promise<void> {
+    await apiRequest(`/api/v1/workspaces/${workspaceId}/notifications/read-all`, {
+      method: 'POST',
+    });
+  }
+
+  async dismissNotification(workspaceId: string, id: string): Promise<void> {
+    await apiRequest(`/api/v1/workspaces/${workspaceId}/notifications/${id}/dismiss`, {
+      method: 'POST',
+    });
+  }
+
+  async updateSettings(
+    workspaceId: string,
+    updates: Partial<AppSettings>
+  ): Promise<AppSettings> {
+    const res = await apiRequest<{ data: AppSettings }>(
+      `/api/v1/workspaces/${workspaceId}/settings`,
+      {
+        method: 'PATCH',
+        body: updates,
+      }
+    );
+    return res.data;
   }
 }
 
-export const subVaultRepository: ISubVaultRepository = new LocalStorageSubVaultRepository();
+export const subVaultRepository: ISubVaultRepository = new RestApiSubVaultRepository();

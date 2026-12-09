@@ -475,11 +475,12 @@ export const ProvidersPage: React.FC = () => {
         title={t.providers.confirmDeleteTitle}
         body={t.providers.confirmDeleteBody}
         onCancel={() => setDeleteTarget(null)}
-        onConfirm={() => {
+        onConfirm={async () => {
           if (!deleteTarget) return;
-          const res = deleteProvider(deleteTarget.id);
-          if (!res.ok && res.error) setErrorMsg(res.error);
+          const targetId = deleteTarget.id;
           setDeleteTarget(null);
+          const res = await deleteProvider(targetId);
+          if (!res.ok && res.error) setErrorMsg(res.error);
         }}
       />
     </div>

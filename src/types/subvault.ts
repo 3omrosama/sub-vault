@@ -39,6 +39,7 @@ export type ThemeMode = 'dark' | 'light';
 
 export interface Category {
   id: string;
+  slug?: string;
   name: string;
   nameAr: string;
   description: string;
@@ -74,11 +75,14 @@ export interface PaymentMethod {
 }
 
 export interface InvoiceAttachment {
+  id?: string;
   fileName: string;
   mimeType: string;
   sizeBytes: number;
   uploadedAt: string;
   dataUrl?: string;
+  downloadUrl?: string;
+  sha256Checksum?: string;
 }
 
 export interface Subscription {
@@ -221,3 +225,33 @@ export const BILLING_CYCLES: BillingCycle[] = [
 ];
 
 export const REMINDER_DAY_OPTIONS = [30, 14, 7, 3, 1] as const;
+
+export type WorkspaceRole = 'owner' | 'admin' | 'finance' | 'member' | 'viewer';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  fullName: string;
+  preferredLanguage: LanguageCode;
+  preferredTheme: ThemeMode;
+  sidebarCollapsed: boolean;
+}
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  slug: string;
+  type: 'personal' | 'company';
+  defaultCurrency: CurrencyCode;
+  role: WorkspaceRole;
+  archivedAt?: string | null;
+}
+
+export interface LegacyImportSummary {
+  createdCategories: number;
+  createdProviders: number;
+  createdPaymentMethods: number;
+  createdSubscriptions: number;
+  createdPaymentRecords: number;
+  createdRenewalEvents: number;
+}

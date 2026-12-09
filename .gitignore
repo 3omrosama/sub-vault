@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+!.env.docker.example
+secrets/
+backups/

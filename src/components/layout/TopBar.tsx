@@ -1,16 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
+  Building2,
+  Check,
   CreditCard,
   FolderKanban,
   Languages,
+  LogOut,
   Menu,
   Plus,
   Search,
   Settings,
+  User,
   X,
 } from 'lucide-react';
 import { useSubVault } from '../../context/SubVaultContext';
+import { CurrencyCode, SUPPORTED_CURRENCIES } from '../../types/subvault';
 import { formatCurrency, getEffectiveCycleTotal } from '../../utils/calculations';
 
 interface TopBarProps {
@@ -23,6 +28,12 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenMobileMenu }) => {
   const {
     db,
     t,
+    authUser,
+    workspaces,
+    activeWorkspace,
+    switchWorkspace,
+    createCompanyWorkspace,
+    signOut,
     activeModule,
     setActiveModule,
     unreadNotificationsCount,
@@ -39,6 +50,10 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenMobileMenu }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [profileOpen, setProfileOpen] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
+  const [creatingWs, setCreatingWs] = useState(false);
+  const [newWsName, setNewWsName] = useState('');
+  const [newWsCurrency, setNewWsCurrency] = useState<CurrencyCode>(db.settings.defaultCurrency);
+  const [wsBusy, setWsBusy] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const profileRef = useRef<HTMLDivElement | null>(null);
@@ -112,8 +127,28 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenMobileMenu }) => {
     updateSettings({ language: lang === 'en' ? 'ar' : 'en' });
   };
 
+  const firstName = useMemo(() => {
+    const full = authUser?.fullName?.trim();
+    if (!full) return '';
+    return full.split(/\s+/)[0] || full;
+  }, [authUser?.fullName]);
+
+  const userInitials = useMemo(() => {
+    const full = authUser?.fullName?.trim();
+    if (!full) return 'SV';
+    const parts = full.split(/\s+/);
+    if (parts.length >= 2) return `${parts[0]![0]}${parts[1]![0]}`.toUpperCase();
+    return full.slice(0, 2).toUpperCase();
+  }, [authUser?.fullName]);
+
   const headingTitle =
-    activeModule === 'dashboard' ? t.header.welcome : t.nav[activeModule];
+    activeModule === 'dashboard'
+      ? firstName
+        ? lang === 'ar'
+          ? `مرحباً بعودتك، ${firstName}`
+          : `Welcome back, ${firstName}`
+        : t.header.welcome
+      : t.nav[activeModule];
 
   const headingSubtitle =
     activeModule === 'dashboard'
@@ -207,25 +242,129 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenMobileMenu }) => {
               {!avatarFailed ? (
                 <img
                   src={AVATAR_URL}
-                  alt="Workspace Administrator"
+                  alt={authUser?.fullName || 'Workspace User'}
                   referrerPolicy="no-referrer"
                   onError={() => setAvatarFailed(true)}
                   className="h-full w-full object-cover"
                 />
               ) : (
-                <span className="text-xs font-bold text-[#C4B5FD]">OM</span>
+                <span className="text-xs font-bold text-[#C4B5FD]">{userInitials}</span>
               )}
             </button>
 
             {profileOpen && (
-              <div className="absolute end-0 mt-2 w-60 rounded-2xl border border-zinc-200 dark:border-white/[0.09] bg-white dark:bg-[#141418] p-2 shadow-2xl z-40">
+              <div className="absolute end-0 mt-2 w-72 rounded-2xl border border-zinc-200 dark:border-white/[0.09] bg-white dark:bg-[#141418] p-2 shadow-2xl z-40">
                 <div className="border-b border-zinc-200 dark:border-white/[0.07] px-3 py-2.5 mb-1">
-                  <p className="text-sm font-semibold text-zinc-900 dark:text-white truncate">
-                    {db.settings.workspaceName}
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-sm font-semibold text-zinc-900 dark:text-white truncate">
+                      {authUser?.fullName || db.settings.workspaceName}
+                    </p>
+                    {activeWorkspace && (
+                      <span className="rounded-md bg-[#8B5CF6]/15 px-1.5 py-0.5 text-[10px] font-mono font-medium uppercase text-[#8B5CF6] shrink-0">
+                        {activeWorkspace.role}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
+                    {authUser?.email || ''}
                   </p>
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
-                    omar.omarof95@gmail.com
-                  </p>
+                </div>
+
+                {/* Workspaces Switcher */}
+                <div className="border-b border-zinc-200 dark:border-white/[0.07] pb-2 mb-1">
+                  <div className="flex items-center justify-between px-3 py-1">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      {lang === 'ar' ? 'مساحات العمل' : 'Workspaces'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setCreatingWs((v) => !v)}
+                      className="text-[11px] font-medium text-[#8B5CF6] hover:underline"
+                    >
+                      {creatingWs
+                        ? t.actions.cancel
+                        : lang === 'ar'
+                          ? '+ مساحة شركة'
+                          : '+ New Company'}
+                    </button>
+                  </div>
+
+                  {creatingWs && (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!newWsName.trim() || wsBusy) return;
+                        setWsBusy(true);
+                        const res = await createCompanyWorkspace(newWsName.trim(), newWsCurrency);
+                        setWsBusy(false);
+                        if (res.ok) {
+                          setNewWsName('');
+                          setCreatingWs(false);
+                          setProfileOpen(false);
+                        }
+                      }}
+                      className="mx-2 my-1.5 space-y-2 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#1B1B21] p-2.5"
+                    >
+                      <input
+                        type="text"
+                        required
+                        value={newWsName}
+                        onChange={(e) => setNewWsName(e.target.value)}
+                        placeholder={lang === 'ar' ? 'اسم الشركة' : 'Company name'}
+                        className="w-full rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] px-2.5 py-1.5 text-xs text-zinc-900 dark:text-white focus:border-[#8B5CF6] focus:outline-none"
+                      />
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={newWsCurrency}
+                          onChange={(e) => setNewWsCurrency(e.target.value as CurrencyCode)}
+                          className="rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] px-2 py-1 text-xs font-mono text-zinc-800 dark:text-zinc-200"
+                        >
+                          {SUPPORTED_CURRENCIES.map((c) => (
+                            <option key={c} value={c}>
+                              {c}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="submit"
+                          disabled={wsBusy}
+                          className="flex-1 rounded-lg bg-[#7C3AED] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#6D28D9] disabled:opacity-60"
+                        >
+                          {t.actions.create}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  <div className="max-h-36 overflow-y-auto space-y-0.5 px-1">
+                    {workspaces.map((ws) => {
+                      const isCurrent = ws.id === activeWorkspace?.id;
+                      const WsIcon = ws.type === 'company' ? Building2 : User;
+                      return (
+                        <button
+                          key={ws.id}
+                          type="button"
+                          onClick={async () => {
+                            if (!isCurrent) {
+                              await switchWorkspace(ws.id);
+                            }
+                            setProfileOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-xs transition-colors ${
+                            isCurrent
+                              ? 'bg-[#8B5CF6]/12 text-[#7C3AED] dark:text-[#C4B5FD] font-semibold'
+                              : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <WsIcon className="h-3.5 w-3.5 shrink-0" />
+                            <span className="truncate">{ws.name}</span>
+                          </span>
+                          {isCurrent && <Check className="h-3.5 w-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 <button
@@ -280,6 +419,20 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenMobileMenu }) => {
                   <Settings className="h-3.5 w-3.5 text-[#8B5CF6]" />
                   <span>{t.nav.settings}</span>
                 </button>
+
+                <div className="mt-1 border-t border-zinc-200 dark:border-white/[0.07] pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileOpen(false);
+                      void signOut();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-500/10"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    <span>{t.header.logout}</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>

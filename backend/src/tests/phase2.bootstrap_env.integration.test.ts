@@ -145,25 +145,39 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     const dev = YAML.parse(devRaw) as Record<string, any>;
 
     // Production security assertions
+    expect(prodRaw).not.toContain('1720');
     expect(prod.services.postgres.ports).toBeUndefined();
     expect(prod.services.postgres.secrets).toContain('db_admin_password');
+    expect(prod.services.minio.ports).toBeUndefined();
     expect(prod.services['subvault-migrate'].restart).toBe('no');
     expect(prod.services['subvault-api'].depends_on['subvault-migrate'].condition).toBe(
       'service_completed_successfully'
     );
-    expect(prod.services['subvault-api'].environment.COOKIE_SECURE).toBe('true');
+    expect(prod.services['subvault-api'].environment.COOKIE_SECURE).toBe('${COOKIE_SECURE:-false}');
     expect(prod.services['subvault-api'].secrets).toEqual(
-      expect.arrayContaining(['db_app_password', 'jwt_secret', 'cookie_secret'])
+      expect.arrayContaining([
+        'db_app_password',
+        'jwt_secret',
+        'cookie_secret',
+        'minio_root_user',
+        'minio_root_password',
+      ])
     );
+    expect(prod.services['subvault-worker'].command).toEqual(['node', 'dist/worker.js']);
+    expect(prod.services['subvault-web'].ports).toEqual(['1721:80']);
     expect(prod.networks.internal_net.internal).toBe(true);
     expect(prod.volumes.subvault_pg_data).toBeDefined();
+    expect(prod.volumes.subvault_minio_data).toBeDefined();
 
-    // Development profile assertions (loopback-only debug ports, auto-migrations)
+    // Development profile assertions (loopback-only debug ports, auto-migrations, 1721:80 web)
+    expect(devRaw).not.toContain('1720');
     expect(dev.services.postgres.ports[0]).toMatch(/^127\.0\.0\.1:/);
     expect(dev.services['subvault-api'].ports[0]).toMatch(/^127\.0\.0\.1:/);
+    expect(dev.services['subvault-web'].ports).toEqual(['1721:80']);
     expect(dev.services['subvault-api'].depends_on['subvault-migrate'].condition).toBe(
       'service_completed_successfully'
     );
     expect(dev.volumes.subvault_dev_pg_data).toBeDefined();
+    expect(dev.volumes.subvault_dev_minio_data).toBeDefined();
   });
 });

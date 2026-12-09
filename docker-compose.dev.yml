@@ -1,4 +1,4 @@
-# SubVault Development Profile (Incremental — Phase 2: PostgreSQL 16 + Auto-Migrate + Auth/RBAC API)
+# SubVault Development Profile (Full Docker Stack with Loopback Debug Ports)
 # Usage: docker compose -f docker-compose.dev.yml --env-file .env.dev up --build
 name: subvault-dev
 
@@ -11,15 +11,54 @@ services:
       POSTGRES_USER: ${DB_ADMIN_USER:-postgres}
       POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?Set DB_ADMIN_PASSWORD in .env.dev}
     ports:
-      # Loopback-only for local debugging and Drizzle/psql inspection
       - "127.0.0.1:${DEV_PG_PORT:-5432}:5432"
     volumes:
       - subvault_dev_pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_ADMIN_USER:-postgres} -d ${DB_NAME:-subvault_dev}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${DB_ADMIN_USER:-postgres} -d ${DB_NAME:-subvault_dev}"]
       interval: 5s
       timeout: 5s
       retries: 10
+    networks:
+      - dev_net
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-subvault_minio_dev}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env.dev}
+    volumes:
+      - subvault_dev_minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - dev_net
+
+  subvault-minio-init:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    restart: "no"
+    command: ["node", "dist/db/initStorage.js"]
+    healthcheck:
+      disable: true
+    environment:
+      NODE_ENV: development
+      LOG_LEVEL: debug
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: "9000"
+      MINIO_USE_SSL: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET:-subvault-invoices}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-subvault_minio_dev}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env.dev}
+    depends_on:
+      minio:
+        condition: service_healthy
     networks:
       - dev_net
 
@@ -57,7 +96,7 @@ services:
       HOST: 0.0.0.0
       PORT: "4000"
       TRUST_PROXY_HOPS: "1"
-      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://localhost:1721}
       COOKIE_SECURE: "false"
       LOG_LEVEL: debug
       DB_HOST: postgres
@@ -67,9 +106,48 @@ services:
       DB_APP_PASSWORD: ${DB_APP_PASSWORD:?Set DB_APP_PASSWORD in .env.dev}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=32 chars) in .env.dev}
       COOKIE_SECRET: ${COOKIE_SECRET:?Set COOKIE_SECRET (>=32 chars) in .env.dev}
+      STORAGE_DRIVER: minio
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: "9000"
+      MINIO_USE_SSL: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET:-subvault-invoices}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-subvault_minio_dev}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env.dev}
     ports:
-      # Loopback-only API port for direct curl/Supertest/Vite dev proxy debugging
       - "127.0.0.1:${DEV_API_PORT:-4000}:4000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      subvault-migrate:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+      subvault-minio-init:
+        condition: service_completed_successfully
+    networks:
+      - dev_net
+
+  subvault-worker:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    restart: unless-stopped
+    command: ["node", "dist/worker.js"]
+    healthcheck:
+      disable: true
+    environment:
+      NODE_ENV: development
+      LOG_LEVEL: debug
+      WORKER_INTERVAL_MS: ${WORKER_INTERVAL_MS:-30000}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://localhost:1721}
+      COOKIE_SECURE: "false"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-subvault_dev}
+      DB_APP_USER: ${DB_APP_USER:-subvault_app}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?Set DB_APP_PASSWORD in .env.dev}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=32 chars) in .env.dev}
+      COOKIE_SECRET: ${COOKIE_SECRET:?Set COOKIE_SECRET (>=32 chars) in .env.dev}
     depends_on:
       postgres:
         condition: service_healthy
@@ -78,8 +156,22 @@ services:
     networks:
       - dev_net
 
+  subvault-web:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+    restart: unless-stopped
+    ports:
+      - "1721:80"
+    depends_on:
+      subvault-api:
+        condition: service_healthy
+    networks:
+      - dev_net
+
 volumes:
   subvault_dev_pg_data:
+  subvault_dev_minio_data:
 
 networks:
   dev_net:

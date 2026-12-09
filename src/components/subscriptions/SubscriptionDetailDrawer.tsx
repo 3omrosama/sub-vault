@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { useSubVault } from '../../context/SubVaultContext';
+import { subVaultRepository } from '../../services/storageRepository';
 import {
   calculateNextRenewalDate,
   formatCurrency,
@@ -125,12 +126,25 @@ export const SubscriptionDetailDrawer: React.FC = () => {
     setShowAdjustDate(false);
   };
 
-  const handleDownloadAttachment = () => {
-    if (!sub.invoiceAttachment?.dataUrl) return;
-    const a = document.createElement('a');
-    a.href = sub.invoiceAttachment.dataUrl;
-    a.download = sub.invoiceAttachment.fileName;
-    a.click();
+  const handleDownloadAttachment = async () => {
+    const att = sub.invoiceAttachment;
+    if (!att) return;
+    if (att.dataUrl) {
+      const a = document.createElement('a');
+      a.href = att.dataUrl;
+      a.download = att.fileName;
+      a.click();
+      return;
+    }
+    if (att.downloadUrl) {
+      const blob = await subVaultRepository.downloadAttachmentBlob(att.downloadUrl);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = att.fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
   };
 
   const inputClass =
@@ -248,7 +262,7 @@ export const SubscriptionDetailDrawer: React.FC = () => {
               <Calendar className="h-3.5 w-3.5" />
               <span>{t.actions.adjustDate}</span>
             </button>
-            {sub.invoiceAttachment?.dataUrl && (
+            {(sub.invoiceAttachment?.downloadUrl || sub.invoiceAttachment?.dataUrl) && (
               <button
                 type="button"
                 onClick={handleDownloadAttachment}

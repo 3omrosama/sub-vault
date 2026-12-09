@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Download, Eye, FileSpreadsheet, Paperclip, Search } from 'lucide-react';
 import { useSubVault } from '../context/SubVaultContext';
-import { CurrencyCode, SUPPORTED_CURRENCIES } from '../types/subvault';
+import { subVaultRepository } from '../services/storageRepository';
+import { CurrencyCode, InvoiceAttachment, SUPPORTED_CURRENCIES } from '../types/subvault';
 import { formatCurrency, formatDate, getTodayISO } from '../utils/calculations';
 import { ExportColumn, exportToCsv, exportToExcel } from '../utils/exporters';
 
@@ -50,6 +51,25 @@ export const InvoicesPage: React.FC = () => {
     }
     return Array.from(map.entries());
   }, [filtered]);
+
+  const handleDownloadAttachment = async (att: InvoiceAttachment) => {
+    if (att.dataUrl) {
+      const a = document.createElement('a');
+      a.href = att.dataUrl;
+      a.download = att.fileName;
+      a.click();
+      return;
+    }
+    if (att.downloadUrl) {
+      const blob = await subVaultRepository.downloadAttachmentBlob(att.downloadUrl);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = att.fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  };
 
   const handleExport = (format: 'csv' | 'xlsx') => {
     const cols: ExportColumn<(typeof filtered)[number]>[] = [
@@ -212,15 +232,19 @@ export const InvoicesPage: React.FC = () => {
                       </td>
                       <td className="px-4 py-3.5 text-end whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
-                          {linkedSub?.invoiceAttachment?.dataUrl && (
-                            <a
-                              href={linkedSub.invoiceAttachment.dataUrl}
-                              download={linkedSub.invoiceAttachment.fileName}
+                          {(linkedSub?.invoiceAttachment?.downloadUrl ||
+                            linkedSub?.invoiceAttachment?.dataUrl) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                linkedSub?.invoiceAttachment &&
+                                void handleDownloadAttachment(linkedSub.invoiceAttachment)
+                              }
                               title={t.actions.downloadAttachment}
                               className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-[#8B5CF6] dark:hover:bg-white/[0.06]"
                             >
                               <Paperclip className="h-4 w-4" />
-                            </a>
+                            </button>
                           )}
                           {linkedSub && (
                             <button

@@ -78,13 +78,13 @@ export const SettingsPage: React.FC = () => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       const content = typeof reader.result === 'string' ? reader.result : '';
-      const res = importBackupJson(content);
+      const res = await importBackupJson(content);
       if (res.ok) {
         showToast('success', t.settings.importSuccess);
       } else {
-        showToast('error', t.settings.importError);
+        showToast('error', res.error || t.settings.importError);
       }
     };
     reader.readAsText(file);
@@ -388,10 +388,14 @@ export const SettingsPage: React.FC = () => {
         title={t.settings.resetConfirmTitle}
         body={t.settings.resetConfirmBody}
         onCancel={() => setConfirmReset(false)}
-        onConfirm={() => {
-          resetDemoData();
+        onConfirm={async () => {
           setConfirmReset(false);
-          showToast('success', t.settings.savedToast);
+          const res = await resetDemoData();
+          if (res.ok) {
+            showToast('success', t.settings.savedToast);
+          } else {
+            showToast('error', res.error || t.settings.importError);
+          }
         }}
       />
     </div>

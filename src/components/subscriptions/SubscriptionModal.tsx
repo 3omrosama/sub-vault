@@ -62,6 +62,7 @@ export const SubscriptionModal: React.FC = () => {
   const [owner, setOwner] = useState<SubscriptionOwner>('Company');
   const [reminderDays, setReminderDays] = useState<number[]>(db.settings.defaultReminderDays);
   const [fileError, setFileError] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     if (!isSubModalOpen) return;
@@ -99,9 +100,11 @@ export const SubscriptionModal: React.FC = () => {
     } else {
       const defaultProv = db.providers[0];
       const defaultPm = db.paymentMethods.find((p) => p.isDefault) || db.paymentMethods[0];
+      const defaultCat =
+        db.categories.find((c) => c.slug === 'cat_software') || db.categories[0];
       const calcNext = calculateNextRenewalDate(today, 'Monthly');
       setName('');
-      setCategoryId(db.categories[0]?.id || 'cat_other');
+      setCategoryId(defaultCat?.id || '');
       setProviderId(defaultProv?.id || '');
       setProviderWebsite(defaultProv?.website || '');
       setDescription('');
@@ -169,15 +172,25 @@ export const SubscriptionModal: React.FC = () => {
     setFileError('');
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 1.5 * 1024 * 1024) {
-      setFileError('File exceeds 1.5 MB browser storage limit.');
+    const allowedMimes = new Set([
+      'application/pdf',
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+    ]);
+    if (!allowedMimes.has(file.type)) {
+      setFileError('Only PDF, PNG, JPEG, and WEBP files are supported.');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setFileError('File exceeds 10 MB attachment limit.');
       return;
     }
     const reader = new FileReader();
     reader.onload = () => {
       setInvoiceAttachment({
         fileName: file.name,
-        mimeType: file.type || 'application/octet-stream',
+        mimeType: file.type || 'application/pdf',
         sizeBytes: file.size,
         uploadedAt: getTodayISO(),
         dataUrl: typeof reader.result === 'string' ? reader.result : undefined,
@@ -186,9 +199,9 @@ export const SubscriptionModal: React.FC = () => {
     reader.readAsDataURL(file);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || isSaving) return;
 
     const payload = {
       name: name.trim(),
@@ -220,12 +233,17 @@ export const SubscriptionModal: React.FC = () => {
       reminderDays,
     };
 
-    if (editingSubscription) {
-      updateSubscription(editingSubscription.id, payload);
-    } else {
-      addSubscription(payload);
+    setIsSaving(true);
+    try {
+      if (editingSubscription) {
+        await updateSubscription(editingSubscription.id, payload);
+      } else {
+        await addSubscription(payload);
+      }
+      closeSubModal();
+    } finally {
+      setIsSaving(false);
     }
-    closeSubModal();
   };
 
   const inputClass =
@@ -628,7 +646,7 @@ export const SubscriptionModal: React.FC = () => {
                     <span>{t.subscriptions.form.uploadHint}</span>
                     <input
                       type="file"
-                      accept=".pdf,image/*"
+                      accept=".pdf,image/png,image/jpeg,image/webp"
                       onChange={handleFileChange}
                       className="sr-only"
                     />
@@ -688,7 +706,8 @@ export const SubscriptionModal: React.FC = () => {
           <button
             type="submit"
             form="subvault-sub-form"
-            className="rounded-lg bg-[#7C3AED] px-5 py-2 text-sm font-medium text-white hover:bg-[#6D28D9] transition-colors"
+            disabled={isSaving}
+            className="rounded-lg bg-[#7C3AED] px-5 py-2 text-sm font-medium text-white hover:bg-[#6D28D9] disabled:opacity-60 transition-colors"
           >
             {editingSubscription ? t.actions.save : t.actions.create}
           </button>

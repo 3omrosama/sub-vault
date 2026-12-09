@@ -27,11 +27,13 @@ export function redactAuditPayload(
   return walk(value) as Record<string, unknown>;
 }
 
-export function extractRequestMeta(req: Request): {
+export interface RequestMeta {
   ipAddress: string | null;
   userAgent: string | null;
   requestId: string;
-} {
+}
+
+export function extractRequestMeta(req: Request): RequestMeta {
   const rawIp = req.ip?.trim() || null;
   const normalizedIp = rawIp?.startsWith('::ffff:') ? rawIp.slice(7) : rawIp;
   return {

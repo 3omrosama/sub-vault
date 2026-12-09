@@ -9,19 +9,28 @@ import { createCsrfMiddleware } from './middleware/csrf.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { requestIdMiddleware } from './middleware/requestId.js';
 import { createAuthRouter } from './modules/auth/auth.routes.js';
+import { createAssetsRouter } from './modules/assets/assets.routes.js';
+import { createAttachmentsRouter } from './modules/attachments/attachments.routes.js';
+import { createCatalogRouter } from './modules/catalog/catalog.routes.js';
+import { createFinanceRouter } from './modules/finance/finance.routes.js';
+import { createMigrationRouter } from './modules/migration/migration.routes.js';
+import { createNotificationsRouter } from './modules/notifications/notifications.routes.js';
+import { createSubscriptionsRouter } from './modules/subscriptions/subscriptions.routes.js';
 import {
   createInvitationsRouter,
   createWorkspacesRouter,
 } from './modules/workspaces/workspaces.routes.js';
 import { createHealthRouter } from './routes/health.js';
 import { createLogger } from './shared/logger.js';
+import { createStorageDriver } from './shared/storage.js';
 
 export function createApp(deps: { env: AppEnv; dbRuntime: DbRuntime }): Express {
   const { env, dbRuntime } = deps;
   const app = express();
   const httpLogger = createLogger(env.NODE_ENV === 'test' ? 'silent' : env.LOG_LEVEL);
+  const storage = createStorageDriver(env);
 
-  // Explicit proxy trust for aaPanel Nginx -> Docker Edge Nginx -> Express
+  // Explicit proxy trust for Nginx -> Express
   app.set('trust proxy', env.TRUST_PROXY_HOPS);
   app.disable('x-powered-by');
 
@@ -29,6 +38,7 @@ export function createApp(deps: { env: AppEnv; dbRuntime: DbRuntime }): Express 
   app.use(
     helmet({
       contentSecurityPolicy: false,
+      hsts: env.COOKIE_SECURE ? undefined : false,
       crossOriginResourcePolicy: { policy: 'same-origin' },
     })
   );
@@ -65,16 +75,29 @@ export function createApp(deps: { env: AppEnv; dbRuntime: DbRuntime }): Express 
   );
 
   app.use(cookieParser(env.COOKIE_SECRET));
-  app.use(express.json({ limit: '2mb' }));
+  app.use((req, res, next) => {
+    const isLargePayloadRoute =
+      req.path.endsWith('/attachments') || req.path.endsWith('/import');
+    express.json({ limit: isLargePayloadRoute ? '25mb' : '2mb' })(req, res, next);
+  });
   app.use(createCsrfMiddleware(allowedOrigins));
 
-  // Phase 1 routes: health & readiness probes
+  // Health & readiness probes
   app.use('/api/v1/health', createHealthRouter(dbRuntime.pool));
 
-  // Phase 2 routes: Authentication, Sessions, Workspaces, Invitations & RBAC
+  // Authentication, Sessions, Workspaces, Invitations & RBAC
   app.use('/api/v1/auth', createAuthRouter(dbRuntime.db, env));
   app.use('/api/v1/workspaces', createWorkspacesRouter(dbRuntime.db, env));
   app.use('/api/v1/invitations', createInvitationsRouter(dbRuntime.db, env));
+
+  // Workspace-scoped domain modules
+  app.use('/api/v1/workspaces/:wid', createCatalogRouter(dbRuntime.db, env));
+  app.use('/api/v1/workspaces/:wid/subscriptions', createSubscriptionsRouter(dbRuntime.db, env));
+  app.use('/api/v1/workspaces/:wid', createAttachmentsRouter(dbRuntime.db, env, storage));
+  app.use('/api/v1/workspaces/:wid/assets', createAssetsRouter(dbRuntime.db, env));
+  app.use('/api/v1/workspaces/:wid', createFinanceRouter(dbRuntime.db, env));
+  app.use('/api/v1/workspaces/:wid', createNotificationsRouter(dbRuntime.db, env));
+  app.use('/api/v1/workspaces/:wid', createMigrationRouter(dbRuntime.db, env, storage));
 
   app.use(notFoundHandler);
   app.use(errorHandler);

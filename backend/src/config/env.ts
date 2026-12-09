@@ -85,21 +85,52 @@ const envSchema = z
     JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
     COOKIE_SECRET: z.string().min(32, 'COOKIE_SECRET must be at least 32 characters'),
     COOKIE_SECURE: z.boolean(),
+    COOKIE_SAME_SITE: z.enum(['lax', 'strict', 'none']).optional(),
     ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
     REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(30),
     REAUTH_WINDOW_MINUTES: z.coerce.number().int().min(1).max(60).default(15),
     AUTH_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(15 * 60 * 1000),
     AUTH_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(1000).default(20),
+    STORAGE_DRIVER: z.enum(['local', 'minio']).default('local'),
+    LOCAL_UPLOAD_DIR: z.string().min(1).default('./data/uploads'),
+    MINIO_ENDPOINT: z.string().min(1).default('minio'),
+    MINIO_PORT: z.coerce.number().int().min(1).max(65535).default(9000),
+    MINIO_USE_SSL: z.boolean().default(false),
+    MINIO_BUCKET: z.string().min(3).max(63).default('subvault-invoices'),
+    MINIO_ACCESS_KEY: z.string().optional(),
+    MINIO_SECRET_KEY: z.string().optional(),
+    WORKER_INTERVAL_MS: z.coerce.number().int().min(5000).default(60000),
     LOG_LEVEL: z
       .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
       .default('info'),
   })
   .superRefine((data, ctx) => {
-    if ((data.NODE_ENV === 'production' || data.NODE_ENV === 'staging') && !data.COOKIE_SECURE) {
+    const origins = data.CORS_ORIGIN.split(',')
+      .map((o) => o.trim().toLowerCase())
+      .filter(Boolean);
+    const hasHttpsOrigin = origins.some((o) => o.startsWith('https://'));
+
+    if ((data.NODE_ENV === 'production' || data.NODE_ENV === 'staging') && hasHttpsOrigin && !data.COOKIE_SECURE) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['COOKIE_SECURE'],
-        message: 'COOKIE_SECURE must be true in staging and production environments.',
+        message: 'COOKIE_SECURE must be true in staging and production environments when HTTPS origins are configured.',
+      });
+    }
+
+    if (data.COOKIE_SAME_SITE === 'none' && !data.COOKIE_SECURE) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['COOKIE_SAME_SITE'],
+        message: 'COOKIE_SAME_SITE=none requires COOKIE_SECURE=true.',
+      });
+    }
+
+    if (data.STORAGE_DRIVER === 'minio' && (!data.MINIO_ACCESS_KEY || !data.MINIO_SECRET_KEY)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['MINIO_ACCESS_KEY'],
+        message: 'MINIO_ACCESS_KEY and MINIO_SECRET_KEY (or *_FILE) are required when STORAGE_DRIVER=minio.',
       });
     }
   });
@@ -155,7 +186,18 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     resolveEnvOrFile(source, 'COOKIE_SECRET') ??
     (isProdLike ? undefined : crypto.randomBytes(32).toString('hex'));
 
-  const cookieSecure = parseOptionalBool(source.COOKIE_SECURE, isProdLike);
+  const rawCorsOrigin = source.CORS_ORIGIN?.trim() || 'http://localhost:3000';
+  const hasHttpsOrigin = rawCorsOrigin
+    .split(',')
+    .map((o) => o.trim().toLowerCase())
+    .some((o) => o.startsWith('https://'));
+
+  const cookieSecure = parseOptionalBool(source.COOKIE_SECURE, isProdLike && hasHttpsOrigin);
+  const minioUseSsl = parseOptionalBool(source.MINIO_USE_SSL, false);
+  const minioAccessKey =
+    resolveEnvOrFile(source, 'MINIO_ACCESS_KEY') ?? resolveEnvOrFile(source, 'MINIO_ROOT_USER');
+  const minioSecretKey =
+    resolveEnvOrFile(source, 'MINIO_SECRET_KEY') ?? resolveEnvOrFile(source, 'MINIO_ROOT_PASSWORD');
 
   const parsed = envSchema.safeParse({
     ...source,
@@ -167,6 +209,9 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     JWT_SECRET: jwtSecret,
     COOKIE_SECRET: cookieSecret,
     COOKIE_SECURE: cookieSecure,
+    MINIO_USE_SSL: minioUseSsl,
+    MINIO_ACCESS_KEY: minioAccessKey,
+    MINIO_SECRET_KEY: minioSecretKey,
   });
 
   if (!parsed.success) {

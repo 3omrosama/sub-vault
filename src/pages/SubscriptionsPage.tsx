@@ -98,8 +98,11 @@ export const SubscriptionsPage: React.FC<SubscriptionsPageProps> = ({
     return db.subscriptions
       .filter((sub) => {
         if (Boolean(sub.archived) !== showArchived) return false;
-        if (presetCategories && presetCategories.length > 0 && !presetCategories.includes(sub.categoryId)) {
-          return false;
+        if (presetCategories && presetCategories.length > 0) {
+          const cat = getCategoryById(sub.categoryId);
+          const matchesId = presetCategories.includes(sub.categoryId);
+          const matchesSlug = cat?.slug ? presetCategories.includes(cat.slug) : false;
+          if (!matchesId && !matchesSlug) return false;
         }
         if (statusFilter !== 'ALL' && sub.status !== statusFilter) return false;
         if (categoryFilter !== 'ALL' && sub.categoryId !== categoryFilter) return false;
@@ -286,7 +289,12 @@ export const SubscriptionsPage: React.FC<SubscriptionsPageProps> = ({
               >
                 <option value="ALL">{t.subscriptions.allCategories}</option>
                 {db.categories
-                  .filter((cat) => !presetCategories || presetCategories.includes(cat.id))
+                  .filter(
+                    (cat) =>
+                      !presetCategories ||
+                      presetCategories.includes(cat.id) ||
+                      (cat.slug ? presetCategories.includes(cat.slug) : false)
+                  )
                   .map((cat) => (
                     <option key={cat.id} value={cat.id}>
                       {getCategoryLabel(cat)}
@@ -639,14 +647,15 @@ export const SubscriptionsPage: React.FC<SubscriptionsPageProps> = ({
         }
         danger={confirmState?.type === 'delete'}
         onCancel={() => setConfirmState(null)}
-        onConfirm={() => {
+        onConfirm={async () => {
           if (!confirmState) return;
-          if (confirmState.type === 'delete') {
-            deleteSubscription(confirmState.sub.id);
-          } else {
-            cancelSubscription(confirmState.sub.id);
-          }
+          const target = confirmState;
           setConfirmState(null);
+          if (target.type === 'delete') {
+            await deleteSubscription(target.sub.id);
+          } else {
+            await cancelSubscription(target.sub.id);
+          }
         }}
       />
     </div>

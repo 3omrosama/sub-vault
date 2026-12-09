@@ -1,9 +1,5 @@
-# SubVault Production Self-Hosted Profile (Ubuntu + aaPanel Reverse Proxy)
-# Evolving incrementally across roadmap phases:
-# - Phase 2: postgres:16-alpine + subvault-migrate (auto migrations & app role) + subvault-api (Docker Secrets)
-# - Phase 3B+: adds minio, subvault-minio-init, and subvault-web (React SPA + Nginx on 127.0.0.1:8080)
-# - Phase 7+: adds subvault-worker
-# - Phase 9+: adds pg-backup sidecar + AES-256-GCM backup/restore/upgrade scripts
+# SubVault Production Self-Hosted Stack (CasaOS / Ubuntu)
+# External URL: http://192.168.2.251:1721 (Nginx listens on 80 inside container -> host 1721:80)
 name: subvault
 
 services:
@@ -19,10 +15,56 @@ services:
     volumes:
       - subvault_pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_ADMIN_USER:-postgres} -d ${DB_NAME:-subvault}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${DB_ADMIN_USER:-postgres} -d ${DB_NAME:-subvault}"]
       interval: 10s
       timeout: 5s
       retries: 10
+    networks:
+      - internal_net
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/minio_root_user
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+    secrets:
+      - minio_root_user
+      - minio_root_password
+    volumes:
+      - subvault_minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal_net
+
+  subvault-minio-init:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    restart: "no"
+    command: ["node", "dist/db/initStorage.js"]
+    healthcheck:
+      disable: true
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: "9000"
+      MINIO_USE_SSL: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET:-subvault-invoices}
+      MINIO_ACCESS_KEY_FILE: /run/secrets/minio_root_user
+      MINIO_SECRET_KEY_FILE: /run/secrets/minio_root_password
+    secrets:
+      - minio_root_user
+      - minio_root_password
+    depends_on:
+      minio:
+        condition: service_healthy
     networks:
       - internal_net
 
@@ -62,10 +104,57 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: "4000"
-      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-2}
-      CORS_ORIGIN: ${CORS_ORIGIN:?Set CORS_ORIGIN to your HTTPS domain (e.g. https://subvault.example.com)}
-      COOKIE_SECURE: "true"
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://192.168.2.251:1721}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-subvault}
+      DB_APP_USER: ${DB_APP_USER:-subvault_app}
+      DB_APP_PASSWORD_FILE: /run/secrets/db_app_password
+      JWT_SECRET_FILE: /run/secrets/jwt_secret
+      COOKIE_SECRET_FILE: /run/secrets/cookie_secret
+      STORAGE_DRIVER: minio
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: "9000"
+      MINIO_USE_SSL: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET:-subvault-invoices}
+      MINIO_ACCESS_KEY_FILE: /run/secrets/minio_root_user
+      MINIO_SECRET_KEY_FILE: /run/secrets/minio_root_password
+    secrets:
+      - db_app_password
+      - jwt_secret
+      - cookie_secret
+      - minio_root_user
+      - minio_root_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+      subvault-migrate:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+      subvault-minio-init:
+        condition: service_completed_successfully
+    networks:
+      - edge_net
+      - internal_net
+
+  subvault-worker:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    restart: unless-stopped
+    command: ["node", "dist/worker.js"]
+    healthcheck:
+      disable: true
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      WORKER_INTERVAL_MS: ${WORKER_INTERVAL_MS:-60000}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://192.168.2.251:1721}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
       DB_HOST: postgres
       DB_PORT: "5432"
       DB_NAME: ${DB_NAME:-subvault}
@@ -83,11 +172,24 @@ services:
       subvault-migrate:
         condition: service_completed_successfully
     networks:
-      - edge_net
       - internal_net
+
+  subvault-web:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+    restart: unless-stopped
+    ports:
+      - "1721:80"
+    depends_on:
+      subvault-api:
+        condition: service_healthy
+    networks:
+      - edge_net
 
 volumes:
   subvault_pg_data:
+  subvault_minio_data:
 
 networks:
   edge_net:
@@ -98,10 +200,14 @@ networks:
 
 secrets:
   db_admin_password:
-    file: ${SUBVAULT_SECRETS_DIR:-/etc/subvault/secrets}/db_admin_password
+    file: ${SUBVAULT_SECRETS_DIR:-./secrets}/db_admin_password
   db_app_password:
-    file: ${SUBVAULT_SECRETS_DIR:-/etc/subvault/secrets}/db_app_password
+    file: ${SUBVAULT_SECRETS_DIR:-./secrets}/db_app_password
   jwt_secret:
-    file: ${SUBVAULT_SECRETS_DIR:-/etc/subvault/secrets}/jwt_secret
+    file: ${SUBVAULT_SECRETS_DIR:-./secrets}/jwt_secret
   cookie_secret:
-    file: ${SUBVAULT_SECRETS_DIR:-/etc/subvault/secrets}/cookie_secret
+    file: ${SUBVAULT_SECRETS_DIR:-./secrets}/cookie_secret
+  minio_root_user:
+    file: ${SUBVAULT_SECRETS_DIR:-./secrets}/minio_root_user
+  minio_root_password:
+    file: ${SUBVAULT_SECRETS_DIR:-./secrets}/minio_root_password
