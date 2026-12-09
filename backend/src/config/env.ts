@@ -1,0 +1,190 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import dotenv from 'dotenv';
+import { z } from 'zod';
+
+dotenv.config();
+
+/**
+ * Reads a configuration secret from either `KEY` or Docker Secret file `KEY_FILE` (e.g. /run/secrets/*).
+ * When both are present, `KEY_FILE` takes precedence to favor mounted Docker Secrets over env vars.
+ */
+export function resolveEnvOrFile(
+  source: NodeJS.ProcessEnv,
+  key: string
+): string | undefined {
+  const fileKey = `${key}_FILE`;
+  const filePath = source[fileKey]?.trim();
+  if (filePath) {
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`Secret file specified by ${fileKey} does not exist: ${filePath}`);
+    }
+    const content = fs.readFileSync(filePath, 'utf8').trim();
+    if (!content) {
+      throw new Error(`Secret file specified by ${fileKey} is empty: ${filePath}`);
+    }
+    return content;
+  }
+  const direct = source[key]?.trim();
+  return direct && direct.length > 0 ? direct : undefined;
+}
+
+function buildPostgresUrlFromParts(options: {
+  host?: string;
+  port?: string;
+  dbName?: string;
+  user?: string;
+  password?: string;
+}): string | undefined {
+  if (!options.host || !options.dbName || !options.user || !options.password) {
+    return undefined;
+  }
+  const port = options.port || '5432';
+  const encodedUser = encodeURIComponent(options.user);
+  const encodedPass = encodeURIComponent(options.password);
+  return `postgresql://${encodedUser}:${encodedPass}@${options.host}:${port}/${options.dbName}`;
+}
+
+const PG_IDENTIFIER_REGEX = /^[a-z_][a-z0-9_]{0,62}$/;
+
+const envSchema = z
+  .object({
+    NODE_ENV: z.enum(['development', 'test', 'staging', 'production']).default('development'),
+    PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+    HOST: z.string().min(1).default('127.0.0.1'),
+    TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(2),
+    CORS_ORIGIN: z
+      .string()
+      .min(1)
+      .default('http://localhost:3000')
+      .refine((val) => val.trim() !== '*', {
+        message: 'CORS_ORIGIN must not be wildcard "*" for authenticated API security.',
+      }),
+    DATABASE_URL: z
+      .string()
+      .min(1, 'DATABASE_URL (or DATABASE_URL_FILE / DB_* parts) is required')
+      .refine(
+        (val) => val.startsWith('postgres://') || val.startsWith('postgresql://'),
+        'DATABASE_URL must be a valid PostgreSQL connection string'
+      ),
+    MIGRATION_DATABASE_URL: z
+      .string()
+      .optional()
+      .refine(
+        (val) => !val || val.startsWith('postgres://') || val.startsWith('postgresql://'),
+        'MIGRATION_DATABASE_URL must be a valid PostgreSQL connection string'
+      ),
+    DB_APP_USER: z
+      .string()
+      .regex(PG_IDENTIFIER_REGEX, 'DB_APP_USER must be a lowercase PostgreSQL identifier')
+      .default('subvault_app'),
+    DB_APP_PASSWORD: z.string().min(12).optional(),
+    DB_POOL_MAX: z.coerce.number().int().min(1).max(100).default(20),
+    DB_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30000),
+    DB_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(500).default(5000),
+    JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
+    COOKIE_SECRET: z.string().min(32, 'COOKIE_SECRET must be at least 32 characters'),
+    COOKIE_SECURE: z.boolean(),
+    ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
+    REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(30),
+    REAUTH_WINDOW_MINUTES: z.coerce.number().int().min(1).max(60).default(15),
+    AUTH_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(15 * 60 * 1000),
+    AUTH_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(1000).default(20),
+    LOG_LEVEL: z
+      .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
+      .default('info'),
+  })
+  .superRefine((data, ctx) => {
+    if ((data.NODE_ENV === 'production' || data.NODE_ENV === 'staging') && !data.COOKIE_SECURE) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['COOKIE_SECURE'],
+        message: 'COOKIE_SECURE must be true in staging and production environments.',
+      });
+    }
+  });
+
+export type AppEnv = z.infer<typeof envSchema>;
+
+let cachedEnv: AppEnv | null = null;
+
+function parseOptionalBool(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined || value.trim() === '') return fallback;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return true;
+  if (normalized === 'false' || normalized === '0') return false;
+  return fallback;
+}
+
+export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
+  const nodeEnv = source.NODE_ENV || 'development';
+  const isProdLike = nodeEnv === 'production' || nodeEnv === 'staging';
+
+  const dbAppUser = source.DB_APP_USER?.trim() || 'subvault_app';
+  const dbAppPassword = resolveEnvOrFile(source, 'DB_APP_PASSWORD');
+  const dbAdminUser = source.DB_ADMIN_USER?.trim() || 'postgres';
+  const dbAdminPassword = resolveEnvOrFile(source, 'DB_ADMIN_PASSWORD');
+
+  const databaseUrl =
+    resolveEnvOrFile(source, 'DATABASE_URL') ??
+    buildPostgresUrlFromParts({
+      host: source.DB_HOST,
+      port: source.DB_PORT,
+      dbName: source.DB_NAME,
+      user: dbAppUser,
+      password: dbAppPassword,
+    });
+
+  const migrationDatabaseUrl =
+    resolveEnvOrFile(source, 'MIGRATION_DATABASE_URL') ??
+    buildPostgresUrlFromParts({
+      host: source.DB_HOST,
+      port: source.DB_PORT,
+      dbName: source.DB_NAME,
+      user: dbAdminUser,
+      password: dbAdminPassword,
+    });
+
+  // In production/staging, secrets MUST be explicitly supplied via env or Docker Secret *_FILE.
+  // In local dev/test only, ephemeral in-memory random keys are generated if omitted.
+  const jwtSecret =
+    resolveEnvOrFile(source, 'JWT_SECRET') ??
+    (isProdLike ? undefined : crypto.randomBytes(32).toString('hex'));
+
+  const cookieSecret =
+    resolveEnvOrFile(source, 'COOKIE_SECRET') ??
+    (isProdLike ? undefined : crypto.randomBytes(32).toString('hex'));
+
+  const cookieSecure = parseOptionalBool(source.COOKIE_SECURE, isProdLike);
+
+  const parsed = envSchema.safeParse({
+    ...source,
+    NODE_ENV: nodeEnv,
+    DATABASE_URL: databaseUrl,
+    MIGRATION_DATABASE_URL: migrationDatabaseUrl,
+    DB_APP_USER: dbAppUser,
+    DB_APP_PASSWORD: dbAppPassword,
+    JWT_SECRET: jwtSecret,
+    COOKIE_SECRET: cookieSecret,
+    COOKIE_SECURE: cookieSecure,
+  });
+
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .map((issue) => `${issue.path.join('.') || 'env'}: ${issue.message}`)
+      .join('; ');
+    throw new Error(`Invalid backend environment configuration: ${details}`);
+  }
+  return parsed.data;
+}
+
+export function getEnv(): AppEnv {
+  if (!cachedEnv) {
+    cachedEnv = loadEnv();
+  }
+  return cachedEnv;
+}
+
+export function resetEnvCache(): void {
+  cachedEnv = null;
+}

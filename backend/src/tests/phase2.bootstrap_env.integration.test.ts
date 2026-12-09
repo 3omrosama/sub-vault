@@ -1,0 +1,169 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Pool } from 'pg';
+import { afterAll, describe, expect, it } from 'vitest';
+import YAML from 'yaml';
+import { loadEnv } from '../config/env.js';
+import { createDbRuntime, runMigrationsWithLock } from '../db/index.js';
+import { providers } from '../db/schema/index.js';
+import { buildDbUrl, getAdminMaintenanceUrl } from './setup.js';
+
+describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Compose Profiles', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'subvault-secrets-test-'));
+  const bootDbName = 'subvault_phase2_boot_test';
+  const bootRoleName = 'subvault_boot_app_test';
+
+  afterAll(async () => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    const maint = new Pool({ connectionString: getAdminMaintenanceUrl(), max: 2 });
+    try {
+      await maint.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
+        [bootDbName]
+      );
+      await maint.query(`DROP DATABASE IF EXISTS "${bootDbName}"`);
+      await maint.query(`DROP ROLE IF EXISTS "${bootRoleName}"`);
+    } finally {
+      await maint.end();
+    }
+  });
+
+  it('loads Docker Secret *_FILE credentials cleanly and rejects missing/empty secret files or insecure prod config', () => {
+    const dbPassFile = path.join(tempDir, 'db_app_password');
+    const jwtFile = path.join(tempDir, 'jwt_secret');
+    const cookieFile = path.join(tempDir, 'cookie_secret');
+
+    fs.writeFileSync(dbPassFile, 'super_strong_db_pass_2026\n', 'utf8');
+    fs.writeFileSync(jwtFile, `${'a'.repeat(48)}\n`, 'utf8');
+    fs.writeFileSync(cookieFile, `${'b'.repeat(48)}\n`, 'utf8');
+
+    const env = loadEnv({
+      NODE_ENV: 'production',
+      CORS_ORIGIN: 'https://subvault.example.com',
+      DB_HOST: 'postgres',
+      DB_PORT: '5432',
+      DB_NAME: 'subvault',
+      DB_APP_USER: 'subvault_app',
+      DB_APP_PASSWORD_FILE: dbPassFile,
+      JWT_SECRET_FILE: jwtFile,
+      COOKIE_SECRET_FILE: cookieFile,
+    });
+
+    expect(env.DATABASE_URL).toBe(
+      'postgresql://subvault_app:super_strong_db_pass_2026@postgres:5432/subvault'
+    );
+    expect(env.JWT_SECRET).toBe('a'.repeat(48));
+    expect(env.COOKIE_SECRET).toBe('b'.repeat(48));
+    expect(env.COOKIE_SECURE).toBe(true);
+
+    // Missing secret file fails loudly
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        CORS_ORIGIN: 'https://subvault.example.com',
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+        JWT_SECRET_FILE: path.join(tempDir, 'does_not_exist'),
+        COOKIE_SECRET_FILE: cookieFile,
+      })
+    ).toThrow(/does not exist/);
+
+    // Insecure COOKIE_SECURE=false in production fails loudly
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        CORS_ORIGIN: 'https://subvault.example.com',
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+        JWT_SECRET_FILE: jwtFile,
+        COOKIE_SECRET_FILE: cookieFile,
+        COOKIE_SECURE: 'false',
+      })
+    ).toThrow(/COOKIE_SECURE must be true/);
+  });
+
+  it('bootstraps least-privilege non-superuser app role idempotently during runMigrationsWithLock and enforces RLS', async () => {
+    const maintUrl = getAdminMaintenanceUrl();
+    const maint = new Pool({ connectionString: maintUrl, max: 2 });
+    try {
+      await maint.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
+        [bootDbName]
+      );
+      await maint.query(`DROP DATABASE IF EXISTS "${bootDbName}"`);
+      await maint.query(`CREATE DATABASE "${bootDbName}" ENCODING 'UTF8'`);
+    } finally {
+      await maint.end();
+    }
+
+    const adminDbUrl = buildDbUrl(maintUrl, bootDbName);
+    const appPass = crypto.randomBytes(24).toString('hex');
+
+    // Run twice to confirm full idempotency
+    await runMigrationsWithLock(adminDbUrl, { roleName: bootRoleName, password: appPass });
+    await runMigrationsWithLock(adminDbUrl, { roleName: bootRoleName, password: appPass });
+
+    // Confirm role attributes are strictly NOSUPERUSER + NOBYPASSRLS
+    const verifyPool = new Pool({ connectionString: adminDbUrl, max: 2 });
+    try {
+      const roleRes = await verifyPool.query<{
+        rolsuper: boolean;
+        rolbypassrls: boolean;
+        rolcreatedb: boolean;
+        rolcreaterole: boolean;
+      }>(
+        `SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = $1`,
+        [bootRoleName]
+      );
+      expect(roleRes.rows[0]).toEqual({
+        rolsuper: false,
+        rolbypassrls: false,
+        rolcreatedb: false,
+        rolcreaterole: false,
+      });
+    } finally {
+      await verifyPool.end();
+    }
+
+    // Confirm the bootstrapped app role connects cleanly and sees 0 rows without RLS context
+    const appUrl = buildDbUrl(maintUrl, bootDbName, bootRoleName, appPass);
+    const appRuntime = createDbRuntime(appUrl, { max: 2 });
+    try {
+      const rows = await appRuntime.db.select().from(providers);
+      expect(rows).toHaveLength(0);
+    } finally {
+      await appRuntime.pool.end();
+    }
+  });
+
+  it('validates Production (docker-compose.yml) and Development (docker-compose.dev.yml) Compose profiles', () => {
+    const repoRoot = path.resolve(process.cwd(), '..');
+    const prodRaw = fs.readFileSync(path.join(repoRoot, 'docker-compose.yml'), 'utf8');
+    const devRaw = fs.readFileSync(path.join(repoRoot, 'docker-compose.dev.yml'), 'utf8');
+
+    const prod = YAML.parse(prodRaw) as Record<string, any>;
+    const dev = YAML.parse(devRaw) as Record<string, any>;
+
+    // Production security assertions
+    expect(prod.services.postgres.ports).toBeUndefined();
+    expect(prod.services.postgres.secrets).toContain('db_admin_password');
+    expect(prod.services['subvault-migrate'].restart).toBe('no');
+    expect(prod.services['subvault-api'].depends_on['subvault-migrate'].condition).toBe(
+      'service_completed_successfully'
+    );
+    expect(prod.services['subvault-api'].environment.COOKIE_SECURE).toBe('true');
+    expect(prod.services['subvault-api'].secrets).toEqual(
+      expect.arrayContaining(['db_app_password', 'jwt_secret', 'cookie_secret'])
+    );
+    expect(prod.networks.internal_net.internal).toBe(true);
+    expect(prod.volumes.subvault_pg_data).toBeDefined();
+
+    // Development profile assertions (loopback-only debug ports, auto-migrations)
+    expect(dev.services.postgres.ports[0]).toMatch(/^127\.0\.0\.1:/);
+    expect(dev.services['subvault-api'].ports[0]).toMatch(/^127\.0\.0\.1:/);
+    expect(dev.services['subvault-api'].depends_on['subvault-migrate'].condition).toBe(
+      'service_completed_successfully'
+    );
+    expect(dev.volumes.subvault_dev_pg_data).toBeDefined();
+  });
+});

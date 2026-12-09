@@ -1,0 +1,107 @@
+# SubVault Production Self-Hosted Profile (Ubuntu + aaPanel Reverse Proxy)
+# Evolving incrementally across roadmap phases:
+# - Phase 2: postgres:16-alpine + subvault-migrate (auto migrations & app role) + subvault-api (Docker Secrets)
+# - Phase 3B+: adds minio, subvault-minio-init, and subvault-web (React SPA + Nginx on 127.0.0.1:8080)
+# - Phase 7+: adds subvault-worker
+# - Phase 9+: adds pg-backup sidecar + AES-256-GCM backup/restore/upgrade scripts
+name: subvault
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-subvault}
+      POSTGRES_USER: ${DB_ADMIN_USER:-postgres}
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_admin_password
+    secrets:
+      - db_admin_password
+    volumes:
+      - subvault_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_ADMIN_USER:-postgres} -d ${DB_NAME:-subvault}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal_net
+
+  subvault-migrate:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    restart: "no"
+    command: ["node", "dist/db/migrate.js"]
+    healthcheck:
+      disable: true
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-subvault}
+      DB_ADMIN_USER: ${DB_ADMIN_USER:-postgres}
+      DB_ADMIN_PASSWORD_FILE: /run/secrets/db_admin_password
+      DB_APP_USER: ${DB_APP_USER:-subvault_app}
+      DB_APP_PASSWORD_FILE: /run/secrets/db_app_password
+    secrets:
+      - db_admin_password
+      - db_app_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal_net
+
+  subvault-api:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4000"
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-2}
+      CORS_ORIGIN: ${CORS_ORIGIN:?Set CORS_ORIGIN to your HTTPS domain (e.g. https://subvault.example.com)}
+      COOKIE_SECURE: "true"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-subvault}
+      DB_APP_USER: ${DB_APP_USER:-subvault_app}
+      DB_APP_PASSWORD_FILE: /run/secrets/db_app_password
+      JWT_SECRET_FILE: /run/secrets/jwt_secret
+      COOKIE_SECRET_FILE: /run/secrets/cookie_secret
+    secrets:
+      - db_app_password
+      - jwt_secret
+      - cookie_secret
+    depends_on:
+      postgres:
+        condition: service_healthy
+      subvault-migrate:
+        condition: service_completed_successfully
+    networks:
+      - edge_net
+      - internal_net
+
+volumes:
+  subvault_pg_data:
+
+networks:
+  edge_net:
+    driver: bridge
+  internal_net:
+    driver: bridge
+    internal: true
+
+secrets:
+  db_admin_password:
+    file: ${SUBVAULT_SECRETS_DIR:-/etc/subvault/secrets}/db_admin_password
+  db_app_password:
+    file: ${SUBVAULT_SECRETS_DIR:-/etc/subvault/secrets}/db_app_password
+  jwt_secret:
+    file: ${SUBVAULT_SECRETS_DIR:-/etc/subvault/secrets}/jwt_secret
+  cookie_secret:
+    file: ${SUBVAULT_SECRETS_DIR:-/etc/subvault/secrets}/cookie_secret

@@ -1,0 +1,6 @@
+{
+  "name": "SubVault",
+  "description": "Enterprise subscription management platform for tracking domains, cloud infrastructure, SaaS licenses, multi-currency recurring expenses, and renewal schedules.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

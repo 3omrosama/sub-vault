@@ -1,0 +1,86 @@
+# SubVault Development Profile (Incremental — Phase 2: PostgreSQL 16 + Auto-Migrate + Auth/RBAC API)
+# Usage: docker compose -f docker-compose.dev.yml --env-file .env.dev up --build
+name: subvault-dev
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-subvault_dev}
+      POSTGRES_USER: ${DB_ADMIN_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?Set DB_ADMIN_PASSWORD in .env.dev}
+    ports:
+      # Loopback-only for local debugging and Drizzle/psql inspection
+      - "127.0.0.1:${DEV_PG_PORT:-5432}:5432"
+    volumes:
+      - subvault_dev_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_ADMIN_USER:-postgres} -d ${DB_NAME:-subvault_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - dev_net
+
+  subvault-migrate:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    restart: "no"
+    command: ["node", "dist/db/migrate.js"]
+    healthcheck:
+      disable: true
+    environment:
+      NODE_ENV: development
+      LOG_LEVEL: debug
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-subvault_dev}
+      DB_ADMIN_USER: ${DB_ADMIN_USER:-postgres}
+      DB_ADMIN_PASSWORD: ${DB_ADMIN_PASSWORD:?Set DB_ADMIN_PASSWORD in .env.dev}
+      DB_APP_USER: ${DB_APP_USER:-subvault_app}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?Set DB_APP_PASSWORD in .env.dev}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - dev_net
+
+  subvault-api:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    restart: unless-stopped
+    environment:
+      NODE_ENV: development
+      HOST: 0.0.0.0
+      PORT: "4000"
+      TRUST_PROXY_HOPS: "1"
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      COOKIE_SECURE: "false"
+      LOG_LEVEL: debug
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-subvault_dev}
+      DB_APP_USER: ${DB_APP_USER:-subvault_app}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?Set DB_APP_PASSWORD in .env.dev}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=32 chars) in .env.dev}
+      COOKIE_SECRET: ${COOKIE_SECRET:?Set COOKIE_SECRET (>=32 chars) in .env.dev}
+    ports:
+      # Loopback-only API port for direct curl/Supertest/Vite dev proxy debugging
+      - "127.0.0.1:${DEV_API_PORT:-4000}:4000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      subvault-migrate:
+        condition: service_completed_successfully
+    networks:
+      - dev_net
+
+volumes:
+  subvault_dev_pg_data:
+
+networks:
+  dev_net:
+    driver: bridge
