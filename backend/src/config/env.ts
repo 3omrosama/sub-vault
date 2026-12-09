@@ -84,6 +84,8 @@ const envSchema = z
     DB_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(500).default(5000),
     JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
     COOKIE_SECRET: z.string().min(32, 'COOKIE_SECRET must be at least 32 characters'),
+    VAULT_KEK: z.string().min(32, 'VAULT_KEK must be at least 32 characters'),
+    PUBLIC_APP_URL: z.string().optional(),
     COOKIE_SECURE: z.boolean(),
     COOKIE_SAME_SITE: z.enum(['lax', 'strict', 'none']).optional(),
     ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
@@ -186,6 +188,10 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     resolveEnvOrFile(source, 'COOKIE_SECRET') ??
     (isProdLike ? undefined : crypto.randomBytes(32).toString('hex'));
 
+  const vaultKek =
+    resolveEnvOrFile(source, 'VAULT_KEK') ??
+    (isProdLike ? undefined : crypto.randomBytes(32).toString('hex'));
+
   const rawCorsOrigin = source.CORS_ORIGIN?.trim() || 'http://localhost:3000';
   const hasHttpsOrigin = rawCorsOrigin
     .split(',')
@@ -208,6 +214,8 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     DB_APP_PASSWORD: dbAppPassword,
     JWT_SECRET: jwtSecret,
     COOKIE_SECRET: cookieSecret,
+    VAULT_KEK: vaultKek,
+    PUBLIC_APP_URL: source.PUBLIC_APP_URL?.trim() || undefined,
     COOKIE_SECURE: cookieSecure,
     MINIO_USE_SSL: minioUseSsl,
     MINIO_ACCESS_KEY: minioAccessKey,

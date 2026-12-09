@@ -23,6 +23,7 @@ interface PreviewSecrets {
   dbAppPassword: string;
   jwtSecret: string;
   cookieSecret: string;
+  vaultKek: string;
 }
 
 function loadOrCreatePreviewSecrets(): PreviewSecrets {
@@ -30,6 +31,14 @@ function loadOrCreatePreviewSecrets(): PreviewSecrets {
     try {
       const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as Partial<PreviewSecrets>;
       if (parsed.dbAppPassword && parsed.jwtSecret && parsed.cookieSecret) {
+        if (!parsed.vaultKek) {
+          // Preserve exact key continuity for any secrets already encrypted in subvault_preview
+          parsed.vaultKek = crypto
+            .createHmac('sha256', parsed.cookieSecret)
+            .update('subvault-vault-kek-v1')
+            .digest('hex');
+          fs.writeFileSync(STATE_FILE, JSON.stringify(parsed, null, 2), { mode: 0o600 });
+        }
         return parsed as PreviewSecrets;
       }
     } catch {
@@ -40,6 +49,7 @@ function loadOrCreatePreviewSecrets(): PreviewSecrets {
     dbAppPassword: crypto.randomBytes(24).toString('hex'),
     jwtSecret: crypto.randomBytes(32).toString('hex'),
     cookieSecret: crypto.randomBytes(32).toString('hex'),
+    vaultKek: crypto.randomBytes(32).toString('hex'),
   };
   fs.writeFileSync(STATE_FILE, JSON.stringify(secrets, null, 2), { mode: 0o600 });
   return secrets;
@@ -133,6 +143,7 @@ function buildBackendEnv(secrets: PreviewSecrets): NodeJS.ProcessEnv {
     DB_APP_PASSWORD: secrets.dbAppPassword,
     JWT_SECRET: secrets.jwtSecret,
     COOKIE_SECRET: secrets.cookieSecret,
+    VAULT_KEK: secrets.vaultKek,
     STORAGE_DRIVER: 'local',
     LOCAL_UPLOAD_DIR: UPLOAD_DIR,
     WORKER_INTERVAL_MS: process.env.WORKER_INTERVAL_MS || '60000',

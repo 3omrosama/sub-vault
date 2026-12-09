@@ -18,6 +18,7 @@ import {
   Sun,
   X,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { useSubVault } from '../../context/SubVaultContext';
 import { NavModuleId } from '../../types/subvault';
 import { ConfirmDialog } from '../common/ConfirmDialog';
@@ -80,7 +81,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
       ? ChevronRight
       : ChevronLeft;
 
-  const sidebarContent = (
+  const renderSidebarContent = (layoutScope: 'desktop' | 'mobile') => (
     <div className="flex h-full flex-col bg-white dark:bg-[#111115] border-e border-zinc-200 dark:border-white/[0.07]">
       {/* Brand header */}
       <div
@@ -147,7 +148,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
           const isActive =
             activeModule === id ||
             (id === 'settings' &&
-              (activeModule === 'categories' || activeModule === 'payments'));
+              (activeModule === 'categories' ||
+                activeModule === 'payments' ||
+                activeModule === 'profile'));
           const label = t.nav[id];
 
           return (
@@ -156,22 +159,29 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
               type="button"
               onClick={() => handleSelect(id)}
               title={collapsed ? label : undefined}
-              className={`group flex w-full items-center rounded-xl transition-all duration-150 ${
+              className={`group relative flex w-full items-center rounded-xl transition-colors duration-150 ${
                 collapsed ? 'justify-center px-2 py-2.5' : 'gap-3 px-3.5 py-2.5'
               } ${
                 isActive
-                  ? 'bg-[#8B5CF6]/15 text-[#7C3AED] dark:text-[#C4B5FD] font-semibold'
+                  ? 'text-[#7C3AED] dark:text-[#C4B5FD] font-semibold'
                   : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100'
               }`}
             >
+              {isActive && (
+                <motion.span
+                  layoutId={`sidebar-active-pill-${layoutScope}`}
+                  transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                  className="absolute inset-0 rounded-xl bg-[#8B5CF6]/15"
+                />
+              )}
               <Icon
-                className={`h-[18px] w-[18px] shrink-0 transition-colors ${
+                className={`relative z-10 h-[18px] w-[18px] shrink-0 transition-colors ${
                   isActive
                     ? 'text-[#8B5CF6]'
                     : 'text-zinc-400 dark:text-zinc-500 group-hover:text-zinc-700 dark:group-hover:text-zinc-200'
                 }`}
               />
-              {!collapsed && <span className="truncate text-sm">{label}</span>}
+              {!collapsed && <span className="relative z-10 truncate text-sm">{label}</span>}
             </button>
           );
         })}
@@ -237,20 +247,34 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
           collapsed ? 'w-[76px]' : 'w-[252px]'
         }`}
       >
-        <div className="sticky top-0 h-screen">{sidebarContent}</div>
+        <div className="sticky top-0 h-screen">{renderSidebarContent('desktop')}</div>
       </aside>
 
       {/* Mobile overlay drawer */}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden">
-          <div
-            className="fixed inset-0 bg-black/75 backdrop-blur-xs"
-            onClick={onCloseMobile}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 h-full w-[268px] max-w-[82vw]">{sidebarContent}</div>
-        </div>
-      )}
+      <AnimatePresence>
+        {mobileOpen && (
+          <div className="fixed inset-0 z-50 flex lg:hidden">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              className="fixed inset-0 bg-black/75 backdrop-blur-xs"
+              onClick={onCloseMobile}
+              aria-hidden="true"
+            />
+            <motion.div
+              initial={{ x: isRtl ? 280 : -280, opacity: 0.9 }}
+              animate={{ x: 0, opacity: 1 }}
+              exit={{ x: isRtl ? 280 : -280, opacity: 0.9 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              className="relative z-10 h-full w-[268px] max-w-[82vw]"
+            >
+              {renderSidebarContent('mobile')}
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
 
       <ConfirmDialog
         open={logoutConfirmOpen}

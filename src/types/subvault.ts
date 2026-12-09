@@ -32,7 +32,8 @@ export type NavModuleId =
   | 'categories'
   | 'payments'
   | 'notifications'
-  | 'settings';
+  | 'settings'
+  | 'profile';
 
 export type LanguageCode = 'en' | 'ar';
 export type ThemeMode = 'dark' | 'light';
@@ -232,9 +233,13 @@ export interface AuthUser {
   id: string;
   email: string;
   fullName: string;
+  avatarUrl?: string | null;
   preferredLanguage: LanguageCode;
   preferredTheme: ThemeMode;
   sidebarCollapsed: boolean;
+  emailVerifiedAt?: string | null;
+  lastLoginAt?: string | null;
+  createdAt?: string;
 }
 
 export interface WorkspaceSummary {
@@ -255,3 +260,19 @@ export interface LegacyImportSummary {
   createdPaymentRecords: number;
   createdRenewalEvents: number;
 }
+
+export type SmtpEncryptionMode = 'none' | 'ssl_tls' | 'starttls';
+
+export interface SmtpSettingsDto {
+  configured: boolean;
+  isEnabled: boolean;
+  host: string;
+  port: number;
+  encryption: SmtpEncryptionMode;
+  username: string;
+  senderName: string;
+  senderEmail: string;
+  hasPassword: boolean;
+  updatedAt: string | null;
+}
+

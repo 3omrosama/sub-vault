@@ -96,6 +96,7 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
       DATABASE_URL: ctx.appUrl,
       JWT_SECRET: 'test_jwt_secret_minimum_thirty_two_characters_long_001',
       COOKIE_SECRET: 'test_cookie_secret_minimum_thirty_two_characters_long_002',
+      VAULT_KEK: 'test_vault_kek_secret_minimum_thirty_two_characters_long_003',
       COOKIE_SECURE: 'false',
       STORAGE_DRIVER: 'local',
       LOCAL_UPLOAD_DIR: uploadDir,
@@ -147,6 +148,7 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
       DATABASE_URL: ctx.appUrl,
       JWT_SECRET: 'prod_lan_jwt_secret_minimum_thirty_two_characters_long_001',
       COOKIE_SECRET: 'prod_lan_cookie_secret_minimum_thirty_two_characters_long_002',
+      VAULT_KEK: 'prod_lan_vault_kek_secret_minimum_thirty_two_characters_003',
       COOKIE_SECURE: 'false',
     });
     expect(lanEnv.COOKIE_SECURE).toBe(false);

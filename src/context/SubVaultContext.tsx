@@ -25,6 +25,8 @@ import {
   NotificationItem,
   PaymentMethod,
   Provider,
+  SmtpEncryptionMode,
+  SmtpSettingsDto,
   Subscription,
   SubVaultDatabase,
   WorkspaceSummary,
@@ -147,6 +149,64 @@ interface SubVaultContextValue {
   resetDemoData: () => Promise<{ ok: boolean; error?: string }>;
   exportBackupJson: () => string;
   importBackupJson: (raw: string) => Promise<{ ok: boolean; error?: string }>;
+
+  // User Profile, Email Verification, SMTP & Password Recovery
+  updateUserProfile: (updates: {
+    fullName?: string;
+    avatarUrl?: string | null;
+  }) => Promise<{ ok: boolean; user?: AuthUser; error?: string }>;
+  changeUserPassword: (input: {
+    currentPassword: string;
+    newPassword: string;
+  }) => Promise<{ ok: boolean; revokedOtherSessionsCount?: number; error?: string }>;
+  requestUserEmailChange: (input: {
+    newEmail: string;
+    currentPassword: string;
+  }) => Promise<{ ok: boolean; pendingEmail?: string; expiresAt?: string; error?: string }>;
+  verifyUserEmailChange: (code: string) => Promise<{ ok: boolean; error?: string }>;
+  getWorkspaceSmtpSettings: () => Promise<{
+    ok: boolean;
+    data?: SmtpSettingsDto;
+    error?: string;
+  }>;
+  saveWorkspaceSmtpSettings: (payload: {
+    isEnabled: boolean;
+    host: string;
+    port: number;
+    encryption: SmtpEncryptionMode;
+    username?: string;
+    password?: string;
+    clearPassword?: boolean;
+    senderName: string;
+    senderEmail: string;
+  }) => Promise<{ ok: boolean; data?: SmtpSettingsDto; error?: string }>;
+  testWorkspaceSmtpSettings: (payload: {
+    mode: 'verify' | 'send_test';
+    recipientEmail?: string;
+    draftConfig?: {
+      host: string;
+      port: number;
+      encryption: SmtpEncryptionMode;
+      username?: string;
+      password?: string;
+      senderName: string;
+      senderEmail: string;
+    };
+  }) => Promise<{
+    ok: boolean;
+    serverBanner?: string;
+    latencyMs?: number;
+    recipientEmail?: string;
+    messageId?: string;
+    error?: string;
+  }>;
+  requestPasswordReset: (
+    email: string
+  ) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  confirmPasswordReset: (input: {
+    token: string;
+    newPassword: string;
+  }) => Promise<{ ok: boolean; revokedSessionsCount?: number; error?: string }>;
 
   // Session state
   isSignedOut: boolean;
@@ -1016,6 +1076,225 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [activeWorkspaceId, hydrateWorkspaceState]
   );
 
+  // Profile, Email Verification, Password & SMTP callbacks
+  const updateUserProfile = useCallback(
+    async (updates: {
+      fullName?: string;
+      avatarUrl?: string | null;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        setIsSyncing(true);
+        const updatedUser = await subVaultRepository.updateProfile(updates);
+        setAuthUser(updatedUser);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Failed to update profile.' };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    []
+  );
+
+  const changeUserPassword = useCallback(
+    async (input: {
+      currentPassword: string;
+      newPassword: string;
+    }): Promise<{ ok: boolean; revokedOtherSessionsCount?: number; error?: string }> => {
+      try {
+        setIsSyncing(true);
+        const res = await subVaultRepository.changePassword(input);
+        return { ok: true, revokedOtherSessionsCount: res.revokedOtherSessionsCount };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to change password.',
+        };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    []
+  );
+
+  const requestUserEmailChange = useCallback(
+    async (input: {
+      newEmail: string;
+      currentPassword: string;
+    }): Promise<{
+      ok: boolean;
+      pendingEmail?: string;
+      expiresAt?: string;
+      error?: string;
+    }> => {
+      try {
+        setIsSyncing(true);
+        const res = await subVaultRepository.requestEmailChange(input);
+        return {
+          ok: true,
+          pendingEmail: res.pendingEmail,
+          expiresAt: res.expiresAt,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to request email verification code.',
+        };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    []
+  );
+
+  const verifyUserEmailChange = useCallback(
+    async (code: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        setIsSyncing(true);
+        const updatedUser = await subVaultRepository.verifyEmailChange({ code });
+        setAuthUser(updatedUser);
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to verify email code.',
+        };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    []
+  );
+
+  const getWorkspaceSmtpSettings = useCallback(async (): Promise<{
+    ok: boolean;
+    data?: SmtpSettingsDto;
+    error?: string;
+  }> => {
+    if (!activeWorkspaceId) return { ok: false, error: 'No active workspace.' };
+    try {
+      const data = await subVaultRepository.getSmtpSettings(activeWorkspaceId);
+      return { ok: true, data };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to load SMTP settings.',
+      };
+    }
+  }, [activeWorkspaceId]);
+
+  const saveWorkspaceSmtpSettings = useCallback(
+    async (payload: {
+      isEnabled: boolean;
+      host: string;
+      port: number;
+      encryption: SmtpEncryptionMode;
+      username?: string;
+      password?: string;
+      clearPassword?: boolean;
+      senderName: string;
+      senderEmail: string;
+    }): Promise<{ ok: boolean; data?: SmtpSettingsDto; error?: string }> => {
+      if (!activeWorkspaceId) return { ok: false, error: 'No active workspace.' };
+      try {
+        setIsSyncing(true);
+        const data = await subVaultRepository.updateSmtpSettings(activeWorkspaceId, payload);
+        return { ok: true, data };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to save SMTP settings.',
+        };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [activeWorkspaceId]
+  );
+
+  const testWorkspaceSmtpSettings = useCallback(
+    async (payload: {
+      mode: 'verify' | 'send_test';
+      recipientEmail?: string;
+      draftConfig?: {
+        host: string;
+        port: number;
+        encryption: SmtpEncryptionMode;
+        username?: string;
+        password?: string;
+        senderName: string;
+        senderEmail: string;
+      };
+    }): Promise<{
+      ok: boolean;
+      serverBanner?: string;
+      latencyMs?: number;
+      recipientEmail?: string;
+      messageId?: string;
+      error?: string;
+    }> => {
+      if (!activeWorkspaceId) return { ok: false, error: 'No active workspace.' };
+      try {
+        setIsSyncing(true);
+        const res = await subVaultRepository.testSmtpSettings(activeWorkspaceId, payload);
+        return {
+          ok: true,
+          serverBanner: res.serverBanner,
+          latencyMs: res.latencyMs,
+          recipientEmail: res.recipientEmail,
+          messageId: res.messageId,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'SMTP connection test failed.',
+        };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [activeWorkspaceId]
+  );
+
+  const requestPasswordReset = useCallback(
+    async (email: string): Promise<{ ok: boolean; message?: string; error?: string }> => {
+      try {
+        setIsSyncing(true);
+        const res = await subVaultRepository.requestPasswordReset(email);
+        return { ok: true, message: res.message };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to request password reset.',
+        };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    []
+  );
+
+  const confirmPasswordReset = useCallback(
+    async (input: {
+      token: string;
+      newPassword: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        setIsSyncing(true);
+        await subVaultRepository.confirmPasswordReset(input);
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to reset password.',
+        };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    []
+  );
+
   // Lookup helpers
   const providerMap = useMemo(() => new Map(db.providers.map((p) => [p.id, p])), [db.providers]);
   const categoryMap = useMemo(() => new Map(db.categories.map((c) => [c.id, c])), [db.categories]);
@@ -1057,6 +1336,15 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     register,
     switchWorkspace,
     createCompanyWorkspace,
+    updateUserProfile,
+    changeUserPassword,
+    requestUserEmailChange,
+    verifyUserEmailChange,
+    getWorkspaceSmtpSettings,
+    saveWorkspaceSmtpSettings,
+    testWorkspaceSmtpSettings,
+    requestPasswordReset,
+    confirmPasswordReset,
     legacyLocalBackup,
     importLegacyLocalData,
     dismissLegacyMigration,

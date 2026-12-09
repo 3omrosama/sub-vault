@@ -34,10 +34,12 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     const dbPassFile = path.join(tempDir, 'db_app_password');
     const jwtFile = path.join(tempDir, 'jwt_secret');
     const cookieFile = path.join(tempDir, 'cookie_secret');
+    const vaultKekFile = path.join(tempDir, 'vault_kek');
 
     fs.writeFileSync(dbPassFile, 'super_strong_db_pass_2026\n', 'utf8');
     fs.writeFileSync(jwtFile, `${'a'.repeat(48)}\n`, 'utf8');
     fs.writeFileSync(cookieFile, `${'b'.repeat(48)}\n`, 'utf8');
+    fs.writeFileSync(vaultKekFile, `${'c'.repeat(64)}\n`, 'utf8');
 
     const env = loadEnv({
       NODE_ENV: 'production',
@@ -49,6 +51,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
       DB_APP_PASSWORD_FILE: dbPassFile,
       JWT_SECRET_FILE: jwtFile,
       COOKIE_SECRET_FILE: cookieFile,
+      VAULT_KEK_FILE: vaultKekFile,
     });
 
     expect(env.DATABASE_URL).toBe(
@@ -56,7 +59,30 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     );
     expect(env.JWT_SECRET).toBe('a'.repeat(48));
     expect(env.COOKIE_SECRET).toBe('b'.repeat(48));
+    expect(env.VAULT_KEK).toBe('c'.repeat(64));
     expect(env.COOKIE_SECURE).toBe(true);
+
+    // Production refuses to start when VAULT_KEK / VAULT_KEK_FILE is omitted (no COOKIE_SECRET fallback)
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        CORS_ORIGIN: 'https://subvault.example.com',
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+        JWT_SECRET_FILE: jwtFile,
+        COOKIE_SECRET_FILE: cookieFile,
+      })
+    ).toThrow(/VAULT_KEK/);
+
+    // Staging also refuses to start when VAULT_KEK / VAULT_KEK_FILE is omitted
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'staging',
+        CORS_ORIGIN: 'https://staging.subvault.example.com',
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+        JWT_SECRET_FILE: jwtFile,
+        COOKIE_SECRET_FILE: cookieFile,
+      })
+    ).toThrow(/VAULT_KEK/);
 
     // Missing secret file fails loudly
     expect(() =>
@@ -66,6 +92,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
         DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
         JWT_SECRET_FILE: path.join(tempDir, 'does_not_exist'),
         COOKIE_SECRET_FILE: cookieFile,
+        VAULT_KEK_FILE: vaultKekFile,
       })
     ).toThrow(/does not exist/);
 
@@ -77,6 +104,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
         DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
         JWT_SECRET_FILE: jwtFile,
         COOKIE_SECRET_FILE: cookieFile,
+        VAULT_KEK_FILE: vaultKekFile,
         COOKIE_SECURE: 'false',
       })
     ).toThrow(/COOKIE_SECURE must be true/);
@@ -154,20 +182,32 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
       'service_completed_successfully'
     );
     expect(prod.services['subvault-api'].environment.COOKIE_SECURE).toBe('${COOKIE_SECURE:-false}');
+    expect(prod.services['subvault-api'].environment.VAULT_KEK_FILE).toBe('/run/secrets/vault_kek');
     expect(prod.services['subvault-api'].secrets).toEqual(
       expect.arrayContaining([
         'db_app_password',
         'jwt_secret',
         'cookie_secret',
+        'vault_kek',
         'minio_root_user',
         'minio_root_password',
       ])
     );
     expect(prod.services['subvault-worker'].command).toEqual(['node', 'dist/worker.js']);
+    expect(prod.services['subvault-worker'].environment.VAULT_KEK_FILE).toBe(
+      '/run/secrets/vault_kek'
+    );
+    expect(prod.services['subvault-worker'].secrets).toContain('vault_kek');
+    expect(prod.secrets.vault_kek).toBeDefined();
     expect(prod.services['subvault-web'].ports).toEqual(['1721:80']);
     expect(prod.networks.internal_net.internal).toBe(true);
     expect(prod.volumes.subvault_pg_data).toBeDefined();
     expect(prod.volumes.subvault_minio_data).toBeDefined();
+
+    // Verify scripts/install.sh idempotently provisions vault_kek
+    const installScriptRaw = fs.readFileSync(path.join(repoRoot, 'scripts', 'install.sh'), 'utf8');
+    expect(installScriptRaw).toContain('generate_secret "${SECRETS_DIR}/vault_kek" 32');
+    expect(installScriptRaw).toContain('"${SECRETS_DIR}/vault_kek"');
 
     // Development profile assertions (loopback-only debug ports, auto-migrations, 1721:80 web)
     expect(devRaw).not.toContain('1720');

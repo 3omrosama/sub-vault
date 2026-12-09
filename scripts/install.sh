@@ -40,6 +40,7 @@ generate_secret "${SECRETS_DIR}/db_admin_password" 24
 generate_secret "${SECRETS_DIR}/db_app_password" 24
 generate_secret "${SECRETS_DIR}/jwt_secret" 32
 generate_secret "${SECRETS_DIR}/cookie_secret" 32
+generate_secret "${SECRETS_DIR}/vault_kek" 32
 generate_secret "${SECRETS_DIR}/backup_encryption_key" 32
 
 if [ ! -s "${SECRETS_DIR}/minio_root_user" ]; then
@@ -50,7 +51,7 @@ generate_secret "${SECRETS_DIR}/minio_root_password" 24
 
 # Ensure container UIDs (postgres:16-alpine UID 70, node:22-alpine UID 1000) can read mounted Docker secrets
 chmod 644 "${SECRETS_DIR}/db_admin_password" "${SECRETS_DIR}/db_app_password" \
-  "${SECRETS_DIR}/jwt_secret" "${SECRETS_DIR}/cookie_secret" \
+  "${SECRETS_DIR}/jwt_secret" "${SECRETS_DIR}/cookie_secret" "${SECRETS_DIR}/vault_kek" \
   "${SECRETS_DIR}/minio_root_user" "${SECRETS_DIR}/minio_root_password"
 chmod 600 "${SECRETS_DIR}/backup_encryption_key"
 
@@ -67,4 +68,5 @@ docker compose --env-file .env up -d --build
 
 echo "[SubVault] Deployment complete."
 echo "  Frontend URL : $(grep '^CORS_ORIGIN=' .env | cut -d= -f2- || echo 'http://192.168.2.251:1721')"
+echo "  Vault KEK    : ${SECRETS_DIR}/vault_kek (CRITICAL: back this up offline! Required to decrypt stored SMTP & vault secrets)"
 echo "  Backup Key   : ${SECRETS_DIR}/backup_encryption_key (back this up offline outside the server!)"

@@ -115,6 +115,7 @@ services:
       DB_APP_PASSWORD_FILE: /run/secrets/db_app_password
       JWT_SECRET_FILE: /run/secrets/jwt_secret
       COOKIE_SECRET_FILE: /run/secrets/cookie_secret
+      VAULT_KEK_FILE: /run/secrets/vault_kek
       STORAGE_DRIVER: minio
       MINIO_ENDPOINT: minio
       MINIO_PORT: "9000"
@@ -126,6 +127,7 @@ services:
       - db_app_password
       - jwt_secret
       - cookie_secret
+      - vault_kek
       - minio_root_user
       - minio_root_password
     depends_on:
@@ -162,10 +164,12 @@ services:
       DB_APP_PASSWORD_FILE: /run/secrets/db_app_password
       JWT_SECRET_FILE: /run/secrets/jwt_secret
       COOKIE_SECRET_FILE: /run/secrets/cookie_secret
+      VAULT_KEK_FILE: /run/secrets/vault_kek
     secrets:
       - db_app_password
       - jwt_secret
       - cookie_secret
+      - vault_kek
     depends_on:
       postgres:
         condition: service_healthy
@@ -207,6 +211,8 @@ secrets:
     file: ${SUBVAULT_SECRETS_DIR:-./secrets}/jwt_secret
   cookie_secret:
     file: ${SUBVAULT_SECRETS_DIR:-./secrets}/cookie_secret
+  vault_kek:
+    file: ${SUBVAULT_SECRETS_DIR:-./secrets}/vault_kek
   minio_root_user:
     file: ${SUBVAULT_SECRETS_DIR:-./secrets}/minio_root_user
   minio_root_password:

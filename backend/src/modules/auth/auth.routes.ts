@@ -4,22 +4,33 @@ import type { AppEnv } from '../../config/env.js';
 import type { SubVaultDb } from '../../db/index.js';
 import { createRequireAuth } from '../../middleware/auth.js';
 import { REFRESH_COOKIE_NAME } from '../../middleware/csrf.js';
-import { createAuthRateLimiter } from '../../middleware/rateLimit.js';
+import {
+   createAuthRateLimiter,
+  createPasswordRecoveryRateLimiter,
+} from '../../middleware/rateLimit.js';
 import { extractRequestMeta } from '../../shared/audit.js';
 import { badRequest, unauthorized } from '../../shared/errors.js';
+import type { ObjectStorageDriver } from '../../shared/storage.js';
 import {
+  changeUserPassword,
   clearAuthCookies,
+  confirmPasswordReset,
+  getUserAvatarObject,
   getUserProfile,
   listActiveUserSessions,
   listUserWorkspaces,
   loginUser,
   reauthenticateSession,
   registerUser,
+  requestPasswordReset,
+  requestUserEmailChange,
   revokeAllUserSessions,
   revokeSessionById,
   rotateRefreshSession,
   setAuthCookies,
   updateUserPreferences,
+  updateUserProfile,
+  verifyUserEmailChange,
 } from './auth.service.js';
 
 const registerSchema = z.object({
@@ -49,13 +60,55 @@ const preferencesSchema = z.object({
   fullName: z.string().trim().min(2).max(120).optional(),
 });
 
+const profileUpdateSchema = z.object({
+  fullName: z.string().trim().min(2, 'Display name must be at least 2 characters.').max(120).optional(),
+  avatarUrl: z.string().max(4_500_000).nullable().optional(),
+});
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required.').max(128),
+  newPassword: z
+    .string()
+    .min(10, 'New password must be at least 10 characters long.')
+    .max(128, 'New password must be at most 128 characters.'),
+});
+
+const requestEmailChangeSchema = z.object({
+  newEmail: z.string().trim().email('Please enter a valid email address.').max(255),
+  currentPassword: z.string().min(1, 'Current password is required.').max(128),
+});
+
+const verifyEmailChangeSchema = z.object({
+  code: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, 'Verification code must be a 6-digit number.'),
+});
+
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().email('Please enter a valid email address.').max(255),
+});
+
+const resetPasswordSchema = z.object({
+  token: z.string().trim().min(16, 'Invalid reset token.').max(256),
+  newPassword: z
+    .string()
+    .min(10, 'Password must be at least 10 characters long.')
+    .max(128, 'Password must be at most 128 characters.'),
+});
+
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-export function createAuthRouter(db: SubVaultDb, env: AppEnv): Router {
+export function createAuthRouter(
+  db: SubVaultDb,
+  env: AppEnv,
+  storage: ObjectStorageDriver
+): Router {
   const router = Router();
   const requireAuth = createRequireAuth(db, env);
   const authRateLimiter = createAuthRateLimiter(env);
+  const passwordRecoveryLimiter = createPasswordRecoveryRateLimiter(env);
 
   router.post('/register', authRateLimiter, async (req, res, next) => {
     try {
@@ -86,6 +139,33 @@ export function createAuthRouter(db: SubVaultDb, env: AppEnv): Router {
           activeWorkspaceId: result.activeWorkspaceId,
         },
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/forgot-password', passwordRecoveryLimiter, async (req, res, next) => {
+    try {
+      const body = forgotPasswordSchema.parse(req.body);
+      const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      const data = await requestPasswordReset(
+        db,
+        env,
+        { email: body.email, originUrl: originHeader },
+        extractRequestMeta(req)
+      );
+      res.status(200).json({ data });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/reset-password', passwordRecoveryLimiter, async (req, res, next) => {
+    try {
+      const body = resetPasswordSchema.parse(req.body);
+      const data = await confirmPasswordReset(db, body, extractRequestMeta(req));
+      clearAuthCookies(res, env);
+      res.status(200).json({ data });
     } catch (err) {
       next(err);
     }
@@ -168,6 +248,91 @@ export function createAuthRouter(db: SubVaultDb, env: AppEnv): Router {
     try {
       const body = preferencesSchema.parse(req.body);
       const user = await updateUserPreferences(db, req.auth!.userId, body);
+      res.status(200).json({ data: { user } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch('/me/profile', requireAuth, async (req, res, next) => {
+    try {
+      const body = profileUpdateSchema.parse(req.body);
+      const user = await updateUserProfile(
+        db,
+        storage,
+        req.auth!.userId,
+        body,
+        extractRequestMeta(req)
+      );
+      res.status(200).json({ data: { user } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/avatars/:userId/:fileName', requireAuth, async (req, res, next) => {
+    try {
+      const userId = typeof req.params.userId === 'string' ? req.params.userId : '';
+      const fileName = typeof req.params.fileName === 'string' ? req.params.fileName : '';
+      const avatar = await getUserAvatarObject(storage, userId, fileName);
+
+      res.setHeader('Content-Type', avatar.contentType);
+      res.setHeader('Content-Length', String(avatar.data.length));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', `inline; filename="${avatar.fileName}"`);
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+      );
+      res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
+      res.status(200).send(avatar.data);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/me/password', requireAuth, authRateLimiter, async (req, res, next) => {
+    try {
+      const body = changePasswordSchema.parse(req.body);
+      const data = await changeUserPassword(
+        db,
+        req.auth!.userId,
+        req.auth!.sessionId,
+        body,
+        extractRequestMeta(req)
+      );
+      res.status(200).json({ data });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/me/email/request-change', requireAuth, authRateLimiter, async (req, res, next) => {
+    try {
+      const body = requestEmailChangeSchema.parse(req.body);
+      const data = await requestUserEmailChange(
+        db,
+        env,
+        req.auth!.userId,
+        req.auth!.activeWorkspaceId,
+        body,
+        extractRequestMeta(req)
+      );
+      res.status(200).json({ data });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/me/email/verify-change', requireAuth, authRateLimiter, async (req, res, next) => {
+    try {
+      const body = verifyEmailChangeSchema.parse(req.body);
+      const user = await verifyUserEmailChange(
+        db,
+        req.auth!.userId,
+        body,
+        extractRequestMeta(req)
+      );
       res.status(200).json({ data: { user } });
     } catch (err) {
       next(err);

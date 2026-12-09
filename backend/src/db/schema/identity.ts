@@ -6,6 +6,7 @@ import {
   index,
   inet,
   pgTable,
+  smallint,
   text,
   timestamp,
   uniqueIndex,
@@ -140,5 +141,54 @@ export const workspaceInvitations = pgTable(
     uniqueIndex('uq_workspace_invitations_pending')
       .on(t.workspaceId, t.email)
       .where(sql`${t.acceptedAt} IS NULL`),
+  ]
+);
+
+/**
+ * Single-use, time-limited password recovery tokens.
+ * Only SHA-256 hex (`token_hash`) is persisted; raw tokens are never stored.
+ */
+export const passwordResetTokens = pgTable(
+  'password_reset_tokens',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    tokenHash: char('token_hash', { length: 64 }).notNull().unique(),
+    requestedIp: inet('requested_ip'),
+    userAgent: text('user_agent'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_password_reset_tokens_user_exp').on(t.userId, t.expiresAt),
+  ]
+);
+
+/**
+ * Pending email change requests verified by a single-use 6-digit code sent via SMTP.
+ * Only SHA-256 hex (`code_hash`) is persisted; brute-force attempts are capped at 5.
+ */
+export const emailChangeRequests = pgTable(
+  'email_change_requests',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    newEmail: citext('new_email').notNull(),
+    codeHash: char('code_hash', { length: 64 }).notNull(),
+    attemptCount: smallint('attempt_count').notNull().default(0),
+    requestedIp: inet('requested_ip'),
+    userAgent: text('user_agent'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    verifiedAt: timestamp('verified_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check('chk_email_change_attempts', sql`${t.attemptCount} >= 0 AND ${t.attemptCount} <= 10`),
+    index('idx_email_change_requests_user_created').on(t.userId, t.createdAt),
   ]
 );

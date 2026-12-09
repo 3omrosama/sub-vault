@@ -12,8 +12,10 @@ import {
   Search,
   Settings,
   User,
+  UserCircle2,
   X,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { useSubVault } from '../../context/SubVaultContext';
 import { CurrencyCode, SUPPORTED_CURRENCIES } from '../../types/subvault';
 import { formatCurrency, getEffectiveCycleTotal } from '../../utils/calculations';
@@ -165,11 +167,20 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenMobileMenu }) => {
                 ? t.notifications.subtitle
                 : activeModule === 'settings'
                   ? t.settings.subtitle
-                  : activeModule === 'categories'
-                    ? t.categories.subtitle
-                    : activeModule === 'payments'
-                      ? t.payments.subtitle
-                      : t.subscriptions.subtitle;
+                  : activeModule === 'profile'
+                    ? t.profile.subtitle
+                    : activeModule === 'categories'
+                      ? t.categories.subtitle
+                      : activeModule === 'payments'
+                        ? t.payments.subtitle
+                        : t.subscriptions.subtitle;
+
+  const effectiveAvatarSrc =
+    authUser?.avatarUrl !== undefined
+      ? authUser.avatarUrl
+      : !avatarFailed
+        ? AVATAR_URL
+        : null;
 
   return (
     <>
@@ -239,9 +250,9 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenMobileMenu }) => {
               className="flex h-10 w-10 items-center justify-center overflow-hidden rounded-full border-2 border-zinc-200 dark:border-[#8B5CF6]/50 bg-[#18181D] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8B5CF6] transition-transform hover:scale-[1.03]"
               aria-label="Account menu"
             >
-              {!avatarFailed ? (
+              {effectiveAvatarSrc ? (
                 <img
-                  src={AVATAR_URL}
+                  src={effectiveAvatarSrc}
                   alt={authUser?.fullName || 'Workspace User'}
                   referrerPolicy="no-referrer"
                   onError={() => setAvatarFailed(true)}
@@ -252,334 +263,366 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenMobileMenu }) => {
               )}
             </button>
 
-            {profileOpen && (
-              <div className="absolute end-0 mt-2 w-72 rounded-2xl border border-zinc-200 dark:border-white/[0.09] bg-white dark:bg-[#141418] p-2 shadow-2xl z-40">
-                <div className="border-b border-zinc-200 dark:border-white/[0.07] px-3 py-2.5 mb-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <p className="text-sm font-semibold text-zinc-900 dark:text-white truncate">
-                      {authUser?.fullName || db.settings.workspaceName}
+            <AnimatePresence>
+              {profileOpen && (
+                <motion.div
+                  initial={{ opacity: 0, y: -6, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -6, scale: 0.98 }}
+                  transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+                  className="absolute end-0 mt-2 w-72 rounded-2xl border border-zinc-200 dark:border-white/[0.09] bg-white dark:bg-[#141418] p-2 shadow-2xl z-40"
+                >
+                  <div className="border-b border-zinc-200 dark:border-white/[0.07] px-3 py-2.5 mb-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-semibold text-zinc-900 dark:text-white truncate">
+                        {authUser?.fullName || db.settings.workspaceName}
+                      </p>
+                      {activeWorkspace && (
+                        <span className="rounded-md bg-[#8B5CF6]/15 px-1.5 py-0.5 text-[10px] font-mono font-medium uppercase text-[#8B5CF6] shrink-0">
+                          {activeWorkspace.role}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
+                      {authUser?.email || ''}
                     </p>
-                    {activeWorkspace && (
-                      <span className="rounded-md bg-[#8B5CF6]/15 px-1.5 py-0.5 text-[10px] font-mono font-medium uppercase text-[#8B5CF6] shrink-0">
-                        {activeWorkspace.role}
+                  </div>
+
+                  {/* Workspaces Switcher */}
+                  <div className="border-b border-zinc-200 dark:border-white/[0.07] pb-2 mb-1">
+                    <div className="flex items-center justify-between px-3 py-1">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                        {lang === 'ar' ? 'مساحات العمل' : 'Workspaces'}
                       </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
-                    {authUser?.email || ''}
-                  </p>
-                </div>
+                      <button
+                        type="button"
+                        onClick={() => setCreatingWs((v) => !v)}
+                        className="text-[11px] font-medium text-[#8B5CF6] hover:underline"
+                      >
+                        {creatingWs
+                          ? t.actions.cancel
+                          : lang === 'ar'
+                            ? '+ مساحة شركة'
+                            : '+ New Company'}
+                      </button>
+                    </div>
 
-                {/* Workspaces Switcher */}
-                <div className="border-b border-zinc-200 dark:border-white/[0.07] pb-2 mb-1">
-                  <div className="flex items-center justify-between px-3 py-1">
-                    <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                      {lang === 'ar' ? 'مساحات العمل' : 'Workspaces'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setCreatingWs((v) => !v)}
-                      className="text-[11px] font-medium text-[#8B5CF6] hover:underline"
-                    >
-                      {creatingWs
-                        ? t.actions.cancel
-                        : lang === 'ar'
-                          ? '+ مساحة شركة'
-                          : '+ New Company'}
-                    </button>
-                  </div>
-
-                  {creatingWs && (
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        if (!newWsName.trim() || wsBusy) return;
-                        setWsBusy(true);
-                        const res = await createCompanyWorkspace(newWsName.trim(), newWsCurrency);
-                        setWsBusy(false);
-                        if (res.ok) {
-                          setNewWsName('');
-                          setCreatingWs(false);
-                          setProfileOpen(false);
-                        }
-                      }}
-                      className="mx-2 my-1.5 space-y-2 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#1B1B21] p-2.5"
-                    >
-                      <input
-                        type="text"
-                        required
-                        value={newWsName}
-                        onChange={(e) => setNewWsName(e.target.value)}
-                        placeholder={lang === 'ar' ? 'اسم الشركة' : 'Company name'}
-                        className="w-full rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] px-2.5 py-1.5 text-xs text-zinc-900 dark:text-white focus:border-[#8B5CF6] focus:outline-none"
-                      />
-                      <div className="flex items-center gap-1.5">
-                        <select
-                          value={newWsCurrency}
-                          onChange={(e) => setNewWsCurrency(e.target.value as CurrencyCode)}
-                          className="rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] px-2 py-1 text-xs font-mono text-zinc-800 dark:text-zinc-200"
-                        >
-                          {SUPPORTED_CURRENCIES.map((c) => (
-                            <option key={c} value={c}>
-                              {c}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="submit"
-                          disabled={wsBusy}
-                          className="flex-1 rounded-lg bg-[#7C3AED] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#6D28D9] disabled:opacity-60"
-                        >
-                          {t.actions.create}
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
-                  <div className="max-h-36 overflow-y-auto space-y-0.5 px-1">
-                    {workspaces.map((ws) => {
-                      const isCurrent = ws.id === activeWorkspace?.id;
-                      const WsIcon = ws.type === 'company' ? Building2 : User;
-                      return (
-                        <button
-                          key={ws.id}
-                          type="button"
-                          onClick={async () => {
-                            if (!isCurrent) {
-                              await switchWorkspace(ws.id);
-                            }
+                    {creatingWs && (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!newWsName.trim() || wsBusy) return;
+                          setWsBusy(true);
+                          const res = await createCompanyWorkspace(newWsName.trim(), newWsCurrency);
+                          setWsBusy(false);
+                          if (res.ok) {
+                            setNewWsName('');
+                            setCreatingWs(false);
                             setProfileOpen(false);
-                          }}
-                          className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-xs transition-colors ${
-                            isCurrent
-                              ? 'bg-[#8B5CF6]/12 text-[#7C3AED] dark:text-[#C4B5FD] font-semibold'
-                              : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]'
-                          }`}
-                        >
-                          <span className="flex items-center gap-2 min-w-0">
-                            <WsIcon className="h-3.5 w-3.5 shrink-0" />
-                            <span className="truncate">{ws.name}</span>
-                          </span>
-                          {isCurrent && <Check className="h-3.5 w-3.5 shrink-0" />}
-                        </button>
-                      );
-                    })}
+                          }
+                        }}
+                        className="mx-2 my-1.5 space-y-2 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#1B1B21] p-2.5"
+                      >
+                        <input
+                          type="text"
+                          required
+                          value={newWsName}
+                          onChange={(e) => setNewWsName(e.target.value)}
+                          placeholder={lang === 'ar' ? 'اسم الشركة' : 'Company name'}
+                          className="w-full rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] px-2.5 py-1.5 text-xs text-zinc-900 dark:text-white focus:border-[#8B5CF6] focus:outline-none"
+                        />
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={newWsCurrency}
+                            onChange={(e) => setNewWsCurrency(e.target.value as CurrencyCode)}
+                            className="rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] px-2 py-1 text-xs font-mono text-zinc-800 dark:text-zinc-200"
+                          >
+                            {SUPPORTED_CURRENCIES.map((c) => (
+                              <option key={c} value={c}>
+                                {c}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="submit"
+                            disabled={wsBusy}
+                            className="flex-1 rounded-lg bg-[#7C3AED] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#6D28D9] disabled:opacity-60"
+                          >
+                            {t.actions.create}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    <div className="max-h-36 overflow-y-auto space-y-0.5 px-1">
+                      {workspaces.map((ws) => {
+                        const isCurrent = ws.id === activeWorkspace?.id;
+                        const WsIcon = ws.type === 'company' ? Building2 : User;
+                        return (
+                          <button
+                            key={ws.id}
+                            type="button"
+                            onClick={async () => {
+                              if (!isCurrent) {
+                                await switchWorkspace(ws.id);
+                              }
+                              setProfileOpen(false);
+                            }}
+                            className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-xs transition-colors ${
+                              isCurrent
+                                ? 'bg-[#8B5CF6]/12 text-[#7C3AED] dark:text-[#C4B5FD] font-semibold'
+                                : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <WsIcon className="h-3.5 w-3.5 shrink-0" />
+                              <span className="truncate">{ws.name}</span>
+                            </span>
+                            {isCurrent && <Check className="h-3.5 w-3.5 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    toggleLanguage();
-                    setProfileOpen(false);
-                  }}
-                  className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
-                >
-                  <span className="flex items-center gap-2">
-                    <Languages className="h-3.5 w-3.5 text-[#8B5CF6]" />
-                    <span>{t.settings.language}</span>
-                  </span>
-                  <span className="font-mono text-zinc-400">
-                    {lang === 'en' ? 'العربية' : 'EN'}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveModule('categories');
-                    setProfileOpen(false);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
-                >
-                  <FolderKanban className="h-3.5 w-3.5 text-[#8B5CF6]" />
-                  <span>{t.nav.categories}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveModule('payments');
-                    setProfileOpen(false);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
-                >
-                  <CreditCard className="h-3.5 w-3.5 text-[#8B5CF6]" />
-                  <span>{t.nav.payments}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveModule('settings');
-                    setProfileOpen(false);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
-                >
-                  <Settings className="h-3.5 w-3.5 text-[#8B5CF6]" />
-                  <span>{t.nav.settings}</span>
-                </button>
-
-                <div className="mt-1 border-t border-zinc-200 dark:border-white/[0.07] pt-1">
                   <button
                     type="button"
                     onClick={() => {
+                      setActiveModule('profile');
                       setProfileOpen(false);
-                      void signOut();
                     }}
-                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-500/10"
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
                   >
-                    <LogOut className="h-3.5 w-3.5" />
-                    <span>{t.header.logout}</span>
+                    <UserCircle2 className="h-3.5 w-3.5 text-[#8B5CF6]" />
+                    <span>{t.nav.profile}</span>
                   </button>
-                </div>
-              </div>
-            )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleLanguage();
+                      setProfileOpen(false);
+                    }}
+                    className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Languages className="h-3.5 w-3.5 text-[#8B5CF6]" />
+                      <span>{t.settings.language}</span>
+                    </span>
+                    <span className="font-mono text-zinc-400">
+                      {lang === 'en' ? 'العربية' : 'EN'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModule('categories');
+                      setProfileOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
+                  >
+                    <FolderKanban className="h-3.5 w-3.5 text-[#8B5CF6]" />
+                    <span>{t.nav.categories}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModule('payments');
+                      setProfileOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
+                  >
+                    <CreditCard className="h-3.5 w-3.5 text-[#8B5CF6]" />
+                    <span>{t.nav.payments}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModule('settings');
+                      setProfileOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
+                  >
+                    <Settings className="h-3.5 w-3.5 text-[#8B5CF6]" />
+                    <span>{t.nav.settings}</span>
+                  </button>
+
+                  <div className="mt-1 border-t border-zinc-200 dark:border-white/[0.07] pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileOpen(false);
+                        void signOut();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-500/10"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      <span>{t.header.logout}</span>
+                    </button>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
         </div>
       </header>
 
       {/* Global Command Search Modal */}
-      {searchOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/75 backdrop-blur-xs p-4 pt-[10vh]"
-          role="dialog"
-          aria-modal="true"
-        >
+      <AnimatePresence>
+        {searchOpen && (
           <div
-            className="fixed inset-0"
-            onClick={() => setSearchOpen(false)}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 w-full max-w-xl rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] shadow-2xl overflow-hidden">
-            <div className="flex items-center gap-3 border-b border-zinc-200 dark:border-white/[0.08] px-4 py-3.5">
-              <Search className="h-4.5 w-4.5 text-[#8B5CF6] shrink-0" />
-              <input
-                ref={searchInputRef}
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t.header.searchPlaceholder}
-                className="w-full bg-transparent text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => setSearchOpen(false)}
-                className="rounded-lg p-1 text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+            className="fixed inset-0 z-50 flex items-start justify-center bg-black/75 backdrop-blur-xs p-4 pt-[10vh]"
+            role="dialog"
+            aria-modal="true"
+          >
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.14 }}
+              className="fixed inset-0"
+              onClick={() => setSearchOpen(false)}
+              aria-hidden="true"
+            />
+            <motion.div
+              initial={{ opacity: 0, y: -10, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -10, scale: 0.98 }}
+              transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+              className="relative z-10 w-full max-w-xl rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] shadow-2xl overflow-hidden"
+            >
+              <div className="flex items-center gap-3 border-b border-zinc-200 dark:border-white/[0.08] px-4 py-3.5">
+                <Search className="h-4.5 w-4.5 text-[#8B5CF6] shrink-0" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={t.header.searchPlaceholder}
+                  className="w-full bg-transparent text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setSearchOpen(false)}
+                  className="rounded-lg p-1 text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
 
-            <div className="max-h-[380px] overflow-y-auto p-3 space-y-4">
-              {!searchQuery.trim() ? (
-                <div className="px-3 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                  {t.header.searchPlaceholder}
-                </div>
-              ) : searchResults.subscriptions.length === 0 &&
-                searchResults.providers.length === 0 &&
-                searchResults.invoices.length === 0 ? (
-                <div className="px-3 py-8 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                  {t.header.searchEmpty}
-                </div>
-              ) : (
-                <>
-                  {searchResults.subscriptions.length > 0 && (
-                    <div>
-                      <p className="px-2 pb-1.5 text-[11px] font-semibold text-zinc-400">
-                        {t.nav.subscriptions}
-                      </p>
-                      <div className="space-y-1">
-                        {searchResults.subscriptions.map((sub) => (
-                          <button
-                            key={sub.id}
-                            type="button"
-                            onClick={() => {
-                              setInspectedSubscriptionId(sub.id);
-                              setSearchOpen(false);
-                              setSearchQuery('');
-                            }}
-                            className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-start hover:bg-zinc-100 dark:hover:bg-white/[0.05] transition-colors"
-                          >
-                            <div className="min-w-0">
-                              <p className="truncate text-sm font-medium text-zinc-900 dark:text-white">
-                                {sub.name}
-                              </p>
-                              <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">
-                                {getProviderById(sub.providerId)?.name}
-                                {sub.relatedAsset ? ` · ${sub.relatedAsset}` : ''}
-                              </p>
-                            </div>
-                            <span className="font-mono text-xs font-semibold tabular-nums text-[#8B5CF6] shrink-0">
-                              {formatCurrency(getEffectiveCycleTotal(sub), sub.currency, lang)}
-                            </span>
-                          </button>
-                        ))}
+              <div className="max-h-[380px] overflow-y-auto p-3 space-y-4">
+                {!searchQuery.trim() ? (
+                  <div className="px-3 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                    {t.header.searchPlaceholder}
+                  </div>
+                ) : searchResults.subscriptions.length === 0 &&
+                  searchResults.providers.length === 0 &&
+                  searchResults.invoices.length === 0 ? (
+                  <div className="px-3 py-8 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                    {t.header.searchEmpty}
+                  </div>
+                ) : (
+                  <>
+                    {searchResults.subscriptions.length > 0 && (
+                      <div>
+                        <p className="px-2 pb-1.5 text-[11px] font-semibold text-zinc-400">
+                          {t.nav.subscriptions}
+                        </p>
+                        <div className="space-y-1">
+                          {searchResults.subscriptions.map((sub) => (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={() => {
+                                setInspectedSubscriptionId(sub.id);
+                                setSearchOpen(false);
+                                setSearchQuery('');
+                              }}
+                              className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-start hover:bg-zinc-100 dark:hover:bg-white/[0.05] transition-colors"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate text-sm font-medium text-zinc-900 dark:text-white">
+                                  {sub.name}
+                                </p>
+                                <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">
+                                  {getProviderById(sub.providerId)?.name}
+                                  {sub.relatedAsset ? ` · ${sub.relatedAsset}` : ''}
+                                </p>
+                              </div>
+                              <span className="font-mono text-xs font-semibold tabular-nums text-[#8B5CF6] shrink-0">
+                                {formatCurrency(getEffectiveCycleTotal(sub), sub.currency, lang)}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                  {searchResults.providers.length > 0 && (
-                    <div>
-                      <p className="px-2 pb-1.5 text-[11px] font-semibold text-zinc-400">
-                        {t.nav.providers}
-                      </p>
-                      <div className="space-y-1">
-                        {searchResults.providers.map((prov) => (
-                          <button
-                            key={prov.id}
-                            type="button"
-                            onClick={() => {
-                              navigateToSubscriptionsWithFilter({ providerId: prov.id });
-                              setSearchOpen(false);
-                              setSearchQuery('');
-                            }}
-                            className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-start hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
-                          >
-                            <span className="text-sm font-medium text-zinc-900 dark:text-white">
-                              {prov.name}
-                            </span>
-                            <span className="text-xs text-zinc-500">{prov.website}</span>
-                          </button>
-                        ))}
+                    {searchResults.providers.length > 0 && (
+                      <div>
+                        <p className="px-2 pb-1.5 text-[11px] font-semibold text-zinc-400">
+                          {t.nav.providers}
+                        </p>
+                        <div className="space-y-1">
+                          {searchResults.providers.map((prov) => (
+                            <button
+                              key={prov.id}
+                              type="button"
+                              onClick={() => {
+                                navigateToSubscriptionsWithFilter({ providerId: prov.id });
+                                setSearchOpen(false);
+                                setSearchQuery('');
+                              }}
+                              className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-start hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
+                            >
+                              <span className="text-sm font-medium text-zinc-900 dark:text-white">
+                                {prov.name}
+                              </span>
+                              <span className="text-xs text-zinc-500">{prov.website}</span>
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                  {searchResults.invoices.length > 0 && (
-                    <div>
-                      <p className="px-2 pb-1.5 text-[11px] font-semibold text-zinc-400">
-                        {t.nav.invoices}
-                      </p>
-                      <div className="space-y-1">
-                        {searchResults.invoices.map((inv) => (
-                          <button
-                            key={inv.id}
-                            type="button"
-                            onClick={() => {
-                              setActiveModule('invoices');
-                              setSearchOpen(false);
-                              setSearchQuery('');
-                            }}
-                            className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-start hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
-                          >
-                            <span className="text-xs font-mono text-zinc-900 dark:text-white">
-                              {inv.invoiceNumber} · {inv.subscriptionName}
-                            </span>
-                            <span className="font-mono text-xs tabular-nums text-zinc-400">
-                              {formatCurrency(inv.totalAmount, inv.currency, lang)}
-                            </span>
-                          </button>
-                        ))}
+                    {searchResults.invoices.length > 0 && (
+                      <div>
+                        <p className="px-2 pb-1.5 text-[11px] font-semibold text-zinc-400">
+                          {t.nav.invoices}
+                        </p>
+                        <div className="space-y-1">
+                          {searchResults.invoices.map((inv) => (
+                            <button
+                              key={inv.id}
+                              type="button"
+                              onClick={() => {
+                                setActiveModule('invoices');
+                                setSearchOpen(false);
+                                setSearchQuery('');
+                              }}
+                              className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-start hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
+                            >
+                              <span className="text-xs font-mono text-zinc-900 dark:text-white">
+                                {inv.invoiceNumber} · {inv.subscriptionName}
+                              </span>
+                              <span className="font-mono text-xs tabular-nums text-zinc-400">
+                                {formatCurrency(inv.totalAmount, inv.currency, lang)}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </motion.div>
           </div>
-        </div>
-      )}
+        )}
+      </AnimatePresence>
     </>
   );
 };

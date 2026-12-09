@@ -13,12 +13,55 @@ import {
   markAllNotificationsRead,
   markNotificationRead,
 } from './notifications.service.js';
+import {
+  getWorkspaceSmtpSettings,
+  testWorkspaceSmtpSettings,
+  upsertWorkspaceSmtpSettings,
+} from './smtp.service.js';
 
 const createChannelSchema = z.object({
   channelType: z.enum(['in_app', 'email', 'telegram']),
   displayName: z.string().trim().min(1).max(120),
   isEnabled: z.boolean().optional(),
   routingConfig: z.record(z.string(), z.unknown()).optional(),
+});
+
+const smtpSettingsSchema = z.object({
+  isEnabled: z.boolean().default(true),
+  host: z
+    .string()
+    .trim()
+    .min(1, 'SMTP Host is required')
+    .max(255)
+    .refine((v) => !/[\s\r\n]/.test(v), 'SMTP Host must not contain whitespace'),
+  port: z.coerce.number().int().min(1).max(65535),
+  encryption: z.enum(['none', 'ssl_tls', 'starttls']),
+  username: z.string().trim().max(255).optional().default(''),
+  password: z.string().max(512).optional(),
+  clearPassword: z.boolean().optional(),
+  senderName: z.string().trim().min(1, 'Sender Name is required').max(120),
+  senderEmail: z.string().trim().email('Sender Email must be a valid email address').max(255),
+});
+
+const testSmtpSchema = z.object({
+  mode: z.enum(['verify', 'send_test']),
+  recipientEmail: z.string().trim().email().max(255).optional(),
+  draftConfig: z
+    .object({
+      host: z
+        .string()
+        .trim()
+        .min(1)
+        .max(255)
+        .refine((v) => !/[\s\r\n]/.test(v), 'SMTP Host must not contain whitespace'),
+      port: z.coerce.number().int().min(1).max(65535),
+      encryption: z.enum(['none', 'ssl_tls', 'starttls']),
+      username: z.string().trim().max(255).optional(),
+      password: z.string().max(512).optional(),
+      senderName: z.string().trim().min(1).max(120),
+      senderEmail: z.string().trim().email().max(255),
+    })
+    .optional(),
 });
 
 function paramString(val: unknown): string {
@@ -137,6 +180,64 @@ export function createNotificationsRouter(db: SubVaultDb, env: AppEnv): Router {
     async (req, res, next) => {
       try {
         const data = await listNotificationDeliveries(db, req.workspace!.id);
+        res.status(200).json({ data });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get(
+    '/smtp',
+    requireAuth,
+    createRequirePermission(db, 'workspace:manage_settings', { allowArchived: true }),
+    async (req, res, next) => {
+      try {
+        const data = await getWorkspaceSmtpSettings(db, req.workspace!.id);
+        res.status(200).json({ data });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.put(
+    '/smtp',
+    requireAuth,
+    createRequirePermission(db, 'workspace:manage_settings'),
+    async (req, res, next) => {
+      try {
+        const body = smtpSettingsSchema.parse(req.body);
+        const data = await upsertWorkspaceSmtpSettings(
+          db,
+          env,
+          req.workspace!.id,
+          req.auth!.userId,
+          body,
+          extractRequestMeta(req)
+        );
+        res.status(200).json({ data });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    '/smtp/test',
+    requireAuth,
+    createRequirePermission(db, 'workspace:manage_settings'),
+    async (req, res, next) => {
+      try {
+        const body = testSmtpSchema.parse(req.body);
+        const data = await testWorkspaceSmtpSettings(
+          db,
+          env,
+          req.workspace!.id,
+          req.auth!.userId,
+          body,
+          extractRequestMeta(req)
+        );
         res.status(200).json({ data });
       } catch (err) {
         next(err);

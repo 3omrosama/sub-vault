@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import argon2 from 'argon2';
-import { and, desc, eq, gt, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, ne, sql } from 'drizzle-orm';
 import type { Response } from 'express';
 import type { AppEnv } from '../../config/env.js';
 import type { SubVaultDb } from '../../db/index.js';
 import {
   categories,
+  emailChangeRequests,
+  passwordResetTokens,
   sessions,
   users,
   workspaceMembers,
@@ -22,7 +24,10 @@ import { signAccessToken } from '../../middleware/auth.js';
 import { getRolePermissions, type WorkspaceRole } from '../../rbac/permissions.js';
 import { writeAuditLog, writeGlobalAuditLog } from '../../shared/audit.js';
 import { DEFAULT_WORKSPACE_CATEGORIES } from '../../shared/defaultCategories.js';
-import { AppError, conflict, notFound, unauthorized } from '../../shared/errors.js';
+import { AppError, badRequest, conflict, notFound, unauthorized } from '../../shared/errors.js';
+import { sendSmtpMail } from '../../shared/smtpTransport.js';
+import type { ObjectStorageDriver } from '../../shared/storage.js';
+import { resolveActiveSmtpConfigForUser } from '../notifications/smtp.service.js';
 
 export interface RequestMeta {
   ipAddress: string | null;
@@ -618,6 +623,7 @@ export async function updateUserPreferences(
         ? { sidebarCollapsed: updates.sidebarCollapsed }
         : {}),
       ...(updates.fullName !== undefined ? { fullName: updates.fullName.trim() } : {}),
+      updatedAt: new Date(),
     })
     .where(eq(users.id, userId))
     .returning();
@@ -626,6 +632,756 @@ export async function updateUserPreferences(
     throw unauthorized('User not found.');
   }
   return sanitizeUser(updated);
+}
+
+const DATA_IMAGE_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i;
+const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // Strict 2 MB binary limit
+const AVATAR_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const AVATAR_FILENAME_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(png|jpg|webp|gif)$/i;
+const AVATAR_ROUTE_PREFIX = '/api/v1/auth/avatars/';
+
+interface ParsedAvatarUpload {
+  buffer: Buffer;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  extension: 'png' | 'jpg' | 'webp' | 'gif';
+}
+
+function hasValidImageMagicBytes(
+  buffer: Buffer,
+  extension: 'png' | 'jpg' | 'webp' | 'gif'
+): boolean {
+  if (extension === 'png') {
+    return (
+      buffer.length >= 8 &&
+      buffer
+        .subarray(0, 8)
+        .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    );
+  }
+  if (extension === 'jpg') {
+    return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (extension === 'webp') {
+    return (
+      buffer.length >= 12 &&
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  if (extension === 'gif') {
+    if (buffer.length < 6) return false;
+    const header = buffer.subarray(0, 6).toString('ascii');
+    return header === 'GIF87a' || header === 'GIF89a';
+  }
+  return false;
+}
+
+function parseAndValidateAvatarPayload(rawDataUrl: string): ParsedAvatarUpload {
+  const match = DATA_IMAGE_URL_REGEX.exec(rawDataUrl.trim());
+  if (!match) {
+    throw badRequest(
+      'INVALID_AVATAR_FORMAT',
+      'Profile picture must be a valid PNG, JPEG, WebP, or GIF image.'
+    );
+  }
+
+  const subtype = (match[1] ?? '').toLowerCase();
+  const base64Body = (match[2] ?? '').replace(/\s+/g, '');
+  const buffer = Buffer.from(base64Body, 'base64');
+
+  if (buffer.length === 0) {
+    throw badRequest('INVALID_AVATAR_FORMAT', 'Profile picture image payload is empty.');
+  }
+
+  if (buffer.length > MAX_AVATAR_BYTES) {
+    throw badRequest('AVATAR_TOO_LARGE', 'Profile picture must be 2 MB or smaller.');
+  }
+
+  const extension: 'png' | 'jpg' | 'webp' | 'gif' =
+    subtype === 'png'
+      ? 'png'
+      : subtype === 'webp'
+        ? 'webp'
+        : subtype === 'gif'
+          ? 'gif'
+          : 'jpg';
+
+  const mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' =
+    extension === 'png'
+      ? 'image/png'
+      : extension === 'webp'
+        ? 'image/webp'
+        : extension === 'gif'
+          ? 'image/gif'
+          : 'image/jpeg';
+
+  if (!hasValidImageMagicBytes(buffer, extension)) {
+    throw badRequest(
+      'INVALID_AVATAR_FORMAT',
+      'Profile picture binary header does not match a valid PNG, JPEG, WebP, or GIF image.'
+    );
+  }
+
+  return { buffer, mimeType, extension };
+}
+
+export function extractAvatarStorageKey(avatarUrl: string | null | undefined): string | null {
+  if (!avatarUrl || avatarUrl.startsWith('data:')) {
+    return null;
+  }
+  const trimmed = avatarUrl.trim();
+  if (trimmed.startsWith(AVATAR_ROUTE_PREFIX)) {
+    const rest = trimmed.slice(AVATAR_ROUTE_PREFIX.length);
+    const parts = rest.split('/');
+    if (
+      parts.length === 2 &&
+      AVATAR_UUID_REGEX.test(parts[0]!) &&
+      AVATAR_FILENAME_REGEX.test(parts[1]!)
+    ) {
+      return `avatars/${parts[0]}/${parts[1]}`;
+    }
+  }
+  if (trimmed.startsWith('avatars/')) {
+    const parts = trimmed.split('/');
+    if (
+      parts.length === 3 &&
+      AVATAR_UUID_REGEX.test(parts[1]!) &&
+      AVATAR_FILENAME_REGEX.test(parts[2]!)
+    ) {
+      return `avatars/${parts[1]}/${parts[2]}`;
+    }
+  }
+  return null;
+}
+
+export async function getUserAvatarObject(
+  storage: ObjectStorageDriver,
+  userId: string,
+  fileName: string
+): Promise<{
+  data: Buffer;
+  contentType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  fileName: string;
+}> {
+  if (!AVATAR_UUID_REGEX.test(userId) || !AVATAR_FILENAME_REGEX.test(fileName)) {
+    throw badRequest('INVALID_AVATAR_KEY', 'Invalid avatar identifier.');
+  }
+
+  const storageKey = `avatars/${userId}/${fileName}`;
+  const data = await storage.getObject(storageKey);
+  if (!data) {
+    throw notFound('Profile picture not found.');
+  }
+
+  const lower = fileName.toLowerCase();
+  const contentType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' = lower.endsWith('.png')
+    ? 'image/png'
+    : lower.endsWith('.webp')
+      ? 'image/webp'
+      : lower.endsWith('.gif')
+        ? 'image/gif'
+        : 'image/jpeg';
+
+  return { data, contentType, fileName };
+}
+
+export async function updateUserProfile(
+  db: SubVaultDb,
+  storage: ObjectStorageDriver,
+  userId: string,
+  updates: {
+    fullName?: string;
+    avatarUrl?: string | null;
+  },
+  meta: RequestMeta
+) {
+  const [currentUser] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!currentUser) {
+    throw unauthorized('User not found.');
+  }
+
+  const previousStorageKey = extractAvatarStorageKey(currentUser.avatarUrl);
+  let normalizedAvatarUrl: string | null | undefined = undefined;
+  let shouldDeletePreviousObject = false;
+
+  if (updates.avatarUrl !== undefined) {
+    if (updates.avatarUrl === null || updates.avatarUrl.trim() === '') {
+      normalizedAvatarUrl = null;
+      shouldDeletePreviousObject = Boolean(previousStorageKey);
+    } else {
+      const trimmed = updates.avatarUrl.trim();
+      const existingKey = extractAvatarStorageKey(trimmed);
+      if (existingKey && existingKey === previousStorageKey) {
+        normalizedAvatarUrl = `${AVATAR_ROUTE_PREFIX}${existingKey.slice('avatars/'.length)}`;
+      } else {
+        const parsed = parseAndValidateAvatarPayload(trimmed);
+        const fileName = `${crypto.randomUUID()}.${parsed.extension}`;
+        const storageKey = `avatars/${userId}/${fileName}`;
+        await storage.putObject(storageKey, parsed.buffer, parsed.mimeType);
+        normalizedAvatarUrl = `${AVATAR_ROUTE_PREFIX}${userId}/${fileName}`;
+        shouldDeletePreviousObject = Boolean(
+          previousStorageKey && previousStorageKey !== storageKey
+        );
+      }
+    }
+  }
+
+  const now = new Date();
+  const [updated] = await db
+    .update(users)
+    .set({
+      ...(updates.fullName !== undefined ? { fullName: updates.fullName.trim() } : {}),
+      ...(normalizedAvatarUrl !== undefined ? { avatarUrl: normalizedAvatarUrl } : {}),
+      updatedAt: now,
+    })
+    .where(eq(users.id, userId))
+    .returning();
+
+  if (!updated) {
+    throw unauthorized('User not found.');
+  }
+
+  if (shouldDeletePreviousObject && previousStorageKey) {
+    await storage.deleteObject(previousStorageKey).catch(() => undefined);
+  }
+
+  await writeGlobalAuditLog(db, {
+    actorUserId: userId,
+    action: 'user.profile_updated',
+    entityType: 'user',
+    entityId: userId,
+    afterState: {
+      fullName: updated.fullName,
+      hasAvatar: Boolean(updated.avatarUrl),
+      avatarUrl: updated.avatarUrl,
+    },
+    ipAddress: meta.ipAddress,
+    userAgent: meta.userAgent,
+    requestId: meta.requestId,
+  });
+
+  return sanitizeUser(updated);
+}
+
+export async function changeUserPassword(
+  db: SubVaultDb,
+  userId: string,
+  currentSessionId: string,
+  input: {
+    currentPassword: string;
+    newPassword: string;
+  },
+  meta: RequestMeta
+) {
+  const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!user || !user.isActive) {
+    throw unauthorized('Account is inactive.');
+  }
+
+  const validCurrent = await argon2.verify(user.passwordHash, input.currentPassword);
+  if (!validCurrent) {
+    await writeGlobalAuditLog(db, {
+      actorUserId: userId,
+      action: 'auth.password_change_failed',
+      entityType: 'user',
+      entityId: userId,
+      afterState: { reason: 'invalid_current_password' },
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+    throw new AppError({
+      statusCode: 401,
+      code: 'INVALID_CURRENT_PASSWORD',
+      message: 'Your current password is incorrect.',
+    });
+  }
+
+  if (input.currentPassword === input.newPassword) {
+    throw badRequest(
+      'PASSWORD_UNCHANGED',
+      'New password must be different from your current password.'
+    );
+  }
+
+  const newPasswordHash = await argon2.hash(input.newPassword, ARGON2_OPTIONS);
+  const now = new Date();
+
+  const revokedOtherCount = await db.transaction(async (tx) => {
+    await tx
+      .update(users)
+      .set({
+        passwordHash: newPasswordHash,
+        updatedAt: now,
+      })
+      .where(eq(users.id, userId));
+
+    await tx
+      .update(sessions)
+      .set({ lastReauthAt: now })
+      .where(and(eq(sessions.id, currentSessionId), eq(sessions.userId, userId)));
+
+    const revoked = await tx
+      .update(sessions)
+      .set({ revokedAt: now })
+      .where(
+        and(
+          eq(sessions.userId, userId),
+          ne(sessions.id, currentSessionId),
+          isNull(sessions.revokedAt)
+        )
+      )
+      .returning({ id: sessions.id });
+
+    return revoked.length;
+  });
+
+  await writeGlobalAuditLog(db, {
+    actorUserId: userId,
+    action: 'auth.password_changed',
+    entityType: 'user',
+    entityId: userId,
+    afterState: { revokedOtherSessionsCount: revokedOtherCount },
+    ipAddress: meta.ipAddress,
+    userAgent: meta.userAgent,
+    requestId: meta.requestId,
+  });
+
+  return {
+    changed: true,
+    revokedOtherSessionsCount: revokedOtherCount,
+  };
+}
+
+export async function requestUserEmailChange(
+  db: SubVaultDb,
+  env: AppEnv,
+  userId: string,
+  activeWorkspaceId: string | null,
+  input: {
+    newEmail: string;
+    currentPassword: string;
+  },
+  meta: RequestMeta
+) {
+  const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!user || !user.isActive) {
+    throw unauthorized('Account is inactive.');
+  }
+
+  const validCurrent = await argon2.verify(user.passwordHash, input.currentPassword);
+  if (!validCurrent) {
+    throw new AppError({
+      statusCode: 401,
+      code: 'INVALID_CURRENT_PASSWORD',
+      message: 'Your current password is incorrect.',
+    });
+  }
+
+  const normalizedNewEmail = input.newEmail.trim().toLowerCase();
+  if (normalizedNewEmail === user.email.toLowerCase()) {
+    throw badRequest(
+      'EMAIL_UNCHANGED',
+      'The new email address is identical to your current email address.'
+    );
+  }
+
+  const existing = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(users.email, normalizedNewEmail))
+    .limit(1);
+
+  if (existing.length > 0) {
+    throw conflict(
+      'EMAIL_ALREADY_REGISTERED',
+      'An account with this email address already exists.'
+    );
+  }
+
+  const resolvedSmtp = await resolveActiveSmtpConfigForUser(
+    db,
+    env,
+    userId,
+    activeWorkspaceId
+  );
+
+  if (!resolvedSmtp) {
+    throw badRequest(
+      'SMTP_NOT_CONFIGURED',
+      'Email & SMTP must be configured and enabled in Settings before sending an email verification code.'
+    );
+  }
+
+  const verificationCode = crypto.randomInt(100000, 1000000).toString();
+  const codeHash = hashOpaqueToken(`${userId}:${normalizedNewEmail}:${verificationCode}`);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 15 * 60 * 1000); // 15 minutes
+
+  await db.transaction(async (tx) => {
+    // Expire any previous pending requests for this user
+    await tx
+      .update(emailChangeRequests)
+      .set({ expiresAt: now })
+      .where(
+        and(
+          eq(emailChangeRequests.userId, userId),
+          isNull(emailChangeRequests.verifiedAt),
+          gt(emailChangeRequests.expiresAt, now)
+        )
+      );
+
+    await tx.insert(emailChangeRequests).values({
+      userId,
+      newEmail: normalizedNewEmail,
+      codeHash,
+      attemptCount: 0,
+      expiresAt,
+      requestedIp: meta.ipAddress,
+    });
+  });
+
+  try {
+    await sendSmtpMail(resolvedSmtp.config, {
+      to: normalizedNewEmail,
+      subject: 'SubVault — Verify Your New Email Address',
+      text: [
+        `Hello ${user.fullName},`,
+        '',
+        'You requested to change the email address on your SubVault account.',
+        `Your 6-digit verification code is: ${verificationCode}`,
+        '',
+        'This verification code expires in 15 minutes.',
+        'If you did not request this change, please ignore this email.',
+      ].join('\n'),
+      html: [
+        '<div style="font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 12px; border: 1px solid #1e293b;">',
+        '<h2 style="margin: 0 0 12px; font-size: 18px; color: #38bdf8;">Verify Your New Email Address</h2>',
+        `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${user.fullName}</strong>, enter the 6-digit verification code below in SubVault to confirm your email change:</p>`,
+        `<div style="padding: 16px; text-align: center; background: #1e293b; border-radius: 8px; font-family: monospace; font-size: 28px; font-weight: 700; letter-spacing: 6px; color: #f8fafc; margin-bottom: 16px;">${verificationCode}</div>`,
+        '<p style="margin: 0; font-size: 12px; color: #94a3b8;">This code expires in 15 minutes. If you did not initiate this request, you can safely disregard this message.</p>',
+        '</div>',
+      ].join(''),
+    });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'SMTP delivery error';
+    throw badRequest('SMTP_DELIVERY_FAILED', `Failed to send verification code email: ${rawMsg}`);
+  }
+
+  await writeGlobalAuditLog(db, {
+    actorUserId: userId,
+    action: 'user.email_change_requested',
+    entityType: 'user',
+    entityId: userId,
+    afterState: { pendingEmail: normalizedNewEmail },
+    ipAddress: meta.ipAddress,
+    userAgent: meta.userAgent,
+    requestId: meta.requestId,
+  });
+
+  return {
+    verificationSent: true,
+    pendingEmail: normalizedNewEmail,
+    expiresAt: expiresAt.toISOString(),
+  };
+}
+
+export async function verifyUserEmailChange(
+  db: SubVaultDb,
+  userId: string,
+  input: { code: string },
+  meta: RequestMeta
+) {
+  const cleanCode = input.code.trim();
+  const now = new Date();
+
+  const [pendingReq] = await db
+    .select()
+    .from(emailChangeRequests)
+    .where(
+      and(
+        eq(emailChangeRequests.userId, userId),
+        isNull(emailChangeRequests.verifiedAt),
+        gt(emailChangeRequests.expiresAt, now)
+      )
+    )
+    .orderBy(desc(emailChangeRequests.createdAt))
+    .limit(1);
+
+  if (!pendingReq) {
+    throw badRequest(
+      'NO_PENDING_EMAIL_CHANGE',
+      'No active email verification request found, or your code has expired. Please request a new code.'
+    );
+  }
+
+  if (pendingReq.attemptCount >= 5) {
+    throw new AppError({
+      statusCode: 429,
+      code: 'EMAIL_CODE_MAX_ATTEMPTS',
+      message: 'Maximum verification attempts exceeded. Please request a new verification code.',
+    });
+  }
+
+  const candidateHash = hashOpaqueToken(`${userId}:${pendingReq.newEmail}:${cleanCode}`);
+  const isMatch = crypto.timingSafeEqual(
+    Buffer.from(candidateHash, 'hex'),
+    Buffer.from(pendingReq.codeHash, 'hex')
+  );
+
+  if (!isMatch) {
+    await db
+      .update(emailChangeRequests)
+      .set({ attemptCount: pendingReq.attemptCount + 1 })
+      .where(eq(emailChangeRequests.id, pendingReq.id));
+
+    throw badRequest('INVALID_VERIFICATION_CODE', 'The 6-digit verification code is incorrect.');
+  }
+
+  const updatedUser = await db.transaction(async (tx) => {
+    const existing = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.email, pendingReq.newEmail), ne(users.id, userId)))
+      .limit(1);
+
+    if (existing.length > 0) {
+      throw conflict(
+        'EMAIL_ALREADY_REGISTERED',
+        'An account with this email address already exists.'
+      );
+    }
+
+    await tx
+      .update(emailChangeRequests)
+      .set({ verifiedAt: now })
+      .where(eq(emailChangeRequests.id, pendingReq.id));
+
+    const [updated] = await tx
+      .update(users)
+      .set({
+        email: pendingReq.newEmail,
+        emailVerifiedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(users.id, userId))
+      .returning();
+
+    if (!updated) {
+      throw unauthorized('User not found.');
+    }
+    return updated;
+  });
+
+  await writeGlobalAuditLog(db, {
+    actorUserId: userId,
+    action: 'user.email_changed',
+    entityType: 'user',
+    entityId: userId,
+    afterState: { email: updatedUser.email },
+    ipAddress: meta.ipAddress,
+    userAgent: meta.userAgent,
+    requestId: meta.requestId,
+  });
+
+  return sanitizeUser(updatedUser);
+}
+
+export async function requestPasswordReset(
+  db: SubVaultDb,
+  env: AppEnv,
+  input: { email: string; originUrl?: string },
+  meta: RequestMeta
+) {
+  const normalizedEmail = input.email.trim().toLowerCase();
+  const genericResponse = {
+    accepted: true,
+    message:
+      'If an account with that email address exists, a password reset link has been sent.',
+  };
+
+  const [user] = await db
+    .select()
+    .from(users)
+    .where(eq(users.email, normalizedEmail))
+    .limit(1);
+
+  if (!user || !user.isActive) {
+    await writeGlobalAuditLog(db, {
+      actorUserId: null,
+      action: 'auth.password_reset_requested',
+      entityType: 'user',
+      entityId: null,
+      afterState: { accountFound: false },
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+    return genericResponse;
+  }
+
+  const rawToken = generateOpaqueToken();
+  const tokenHash = hashOpaqueToken(rawToken);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 30 * 60 * 1000); // 30 minutes
+
+  await db.transaction(async (tx) => {
+    // Invalidate any prior unused reset tokens for this user
+    await tx
+      .update(passwordResetTokens)
+      .set({ usedAt: now })
+      .where(and(eq(passwordResetTokens.userId, user.id), isNull(passwordResetTokens.usedAt)));
+
+    await tx.insert(passwordResetTokens).values({
+      userId: user.id,
+      tokenHash,
+      expiresAt,
+      requestedIp: meta.ipAddress,
+      userAgent: meta.userAgent,
+    });
+  });
+
+  const resolvedSmtp = await resolveActiveSmtpConfigForUser(db, env, user.id);
+  const baseAppUrl = (
+    env.PUBLIC_APP_URL ||
+    input.originUrl ||
+    env.CORS_ORIGIN.split(',')[0]?.trim() ||
+    'http://localhost:3000'
+  ).replace(/\/+$/, '');
+
+  const resetUrl = `${baseAppUrl}/?resetToken=${encodeURIComponent(rawToken)}`;
+  let smtpDispatched = false;
+
+  if (resolvedSmtp) {
+    try {
+      await sendSmtpMail(resolvedSmtp.config, {
+        to: user.email,
+        subject: 'SubVault — Password Reset Request',
+        text: [
+          `Hello ${user.fullName},`,
+          '',
+          'We received a request to reset the password for your SubVault account.',
+          'Open the link below to set a new password (valid for 30 minutes, single use only):',
+          '',
+          resetUrl,
+          '',
+          'If you did not request a password reset, you can safely ignore this email.',
+        ].join('\n'),
+        html: [
+          '<div style="font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 12px; border: 1px solid #1e293b;">',
+          '<h2 style="margin: 0 0 12px; font-size: 18px; color: #38bdf8;">Reset Your SubVault Password</h2>',
+          `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${user.fullName}</strong>, click the button below to choose a new password for your SubVault account. This link is valid for <strong>30 minutes</strong> and can only be used once.</p>`,
+          `<div style="margin: 20px 0;"><a href="${resetUrl}" style="display: inline-block; padding: 12px 24px; background: #4f46e5; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 14px;">Reset Password</a></div>`,
+          '<p style="margin: 0; font-size: 12px; color: #94a3b8;">If you did not request a password reset, no changes have been made to your account.</p>',
+          '</div>',
+        ].join(''),
+      });
+      smtpDispatched = true;
+    } catch {
+      smtpDispatched = false;
+    }
+  }
+
+  await writeGlobalAuditLog(db, {
+    actorUserId: user.id,
+    action: 'auth.password_reset_requested',
+    entityType: 'user',
+    entityId: user.id,
+    afterState: { accountFound: true, smtpDispatched },
+    ipAddress: meta.ipAddress,
+    userAgent: meta.userAgent,
+    requestId: meta.requestId,
+  });
+
+  return genericResponse;
+}
+
+export async function confirmPasswordReset(
+  db: SubVaultDb,
+  input: { token: string; newPassword: string },
+  meta: RequestMeta
+) {
+  const cleanToken = input.token.trim();
+  const tokenHash = hashOpaqueToken(cleanToken);
+  const now = new Date();
+
+  const [resetRow] = await db
+    .select()
+    .from(passwordResetTokens)
+    .where(
+      and(
+        eq(passwordResetTokens.tokenHash, tokenHash),
+        isNull(passwordResetTokens.usedAt),
+        gt(passwordResetTokens.expiresAt, now)
+      )
+    )
+    .limit(1);
+
+  if (!resetRow) {
+    throw badRequest(
+      'INVALID_OR_EXPIRED_RESET_TOKEN',
+      'This password reset link is invalid or has expired. Please request a new password reset link.'
+    );
+  }
+
+  const newPasswordHash = await argon2.hash(input.newPassword, ARGON2_OPTIONS);
+
+  const revokedSessionsCount = await db.transaction(async (tx) => {
+    const claimed = await tx
+      .update(passwordResetTokens)
+      .set({ usedAt: now })
+      .where(and(eq(passwordResetTokens.id, resetRow.id), isNull(passwordResetTokens.usedAt)))
+      .returning({ id: passwordResetTokens.id });
+
+    if (claimed.length === 0) {
+      throw badRequest(
+        'INVALID_OR_EXPIRED_RESET_TOKEN',
+        'This password reset link has already been used.'
+      );
+    }
+
+    // Invalidate any other open reset tokens for this user
+    await tx
+      .update(passwordResetTokens)
+      .set({ usedAt: now })
+      .where(
+        and(eq(passwordResetTokens.userId, resetRow.userId), isNull(passwordResetTokens.usedAt))
+      );
+
+    await tx
+      .update(users)
+      .set({
+        passwordHash: newPasswordHash,
+        updatedAt: now,
+      })
+      .where(eq(users.id, resetRow.userId));
+
+    const revoked = await tx
+      .update(sessions)
+      .set({ revokedAt: now })
+      .where(and(eq(sessions.userId, resetRow.userId), isNull(sessions.revokedAt)))
+      .returning({ id: sessions.id });
+
+    return revoked.length;
+  });
+
+  await writeGlobalAuditLog(db, {
+    actorUserId: resetRow.userId,
+    action: 'auth.password_reset_completed',
+    entityType: 'user',
+    entityId: resetRow.userId,
+    afterState: { revokedSessionsCount },
+    ipAddress: meta.ipAddress,
+    userAgent: meta.userAgent,
+    requestId: meta.requestId,
+  });
+
+  return {
+    reset: true,
+    revokedSessionsCount,
+  };
 }
 
 function sanitizeUser(user: typeof users.$inferSelect) {

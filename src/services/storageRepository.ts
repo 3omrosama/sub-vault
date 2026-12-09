@@ -9,6 +9,8 @@ import {
   PaymentRecord,
   Provider,
   RenewalEvent,
+  SmtpEncryptionMode,
+  SmtpSettingsDto,
   Subscription,
   SubVaultDatabase,
   WorkspaceSummary,
@@ -244,6 +246,65 @@ export interface ISubVaultRepository {
     workspaceId: string,
     updates: Partial<AppSettings>
   ): Promise<AppSettings>;
+
+  updateProfile(updates: {
+    fullName?: string;
+    avatarUrl?: string | null;
+  }): Promise<AuthUser>;
+  changePassword(input: {
+    currentPassword: string;
+    newPassword: string;
+  }): Promise<{ changed: boolean; revokedOtherSessionsCount: number }>;
+  requestEmailChange(input: {
+    newEmail: string;
+    currentPassword: string;
+  }): Promise<{ verificationSent: boolean; pendingEmail: string; expiresAt: string }>;
+  verifyEmailChange(input: { code: string }): Promise<AuthUser>;
+
+  getSmtpSettings(workspaceId: string): Promise<SmtpSettingsDto>;
+  updateSmtpSettings(
+    workspaceId: string,
+    payload: {
+      isEnabled: boolean;
+      host: string;
+      port: number;
+      encryption: SmtpEncryptionMode;
+      username?: string;
+      password?: string;
+      clearPassword?: boolean;
+      senderName: string;
+      senderEmail: string;
+    }
+  ): Promise<SmtpSettingsDto>;
+  testSmtpSettings(
+    workspaceId: string,
+    payload: {
+      mode: 'verify' | 'send_test';
+      recipientEmail?: string;
+      draftConfig?: {
+        host: string;
+        port: number;
+        encryption: SmtpEncryptionMode;
+        username?: string;
+        password?: string;
+        senderName: string;
+        senderEmail: string;
+      };
+    }
+  ): Promise<{
+    ok: boolean;
+    mode: 'verify' | 'send_test';
+    serverBanner?: string;
+    latencyMs?: number;
+    recipientEmail?: string;
+    messageId?: string;
+  }>;
+
+  requestPasswordReset(email: string): Promise<{ accepted: boolean; message: string }>;
+  confirmPasswordReset(input: {
+    token: string;
+    newPassword: string;
+  }): Promise<{ reset: boolean; revokedSessionsCount: number }>;
 }
 
 class RestApiSubVaultRepository implements ISubVaultRepository {
@@ -659,6 +720,143 @@ class RestApiSubVaultRepository implements ISubVaultRepository {
         body: updates,
       }
     );
+    return res.data;
+  }
+
+  async updateProfile(updates: {
+    fullName?: string;
+    avatarUrl?: string | null;
+  }): Promise<AuthUser> {
+    const res = await apiRequest<{ data: { user: AuthUser } }>('/api/v1/auth/me/profile', {
+      method: 'PATCH',
+      body: updates,
+    });
+    return res.data.user;
+  }
+
+  async changePassword(input: {
+    currentPassword: string;
+    newPassword: string;
+  }): Promise<{ changed: boolean; revokedOtherSessionsCount: number }> {
+    const res = await apiRequest<{
+      data: { changed: boolean; revokedOtherSessionsCount: number };
+    }>('/api/v1/auth/me/password', {
+      method: 'POST',
+      body: input,
+    });
+    return res.data;
+  }
+
+  async requestEmailChange(input: {
+    newEmail: string;
+    currentPassword: string;
+  }): Promise<{ verificationSent: boolean; pendingEmail: string; expiresAt: string }> {
+    const res = await apiRequest<{
+      data: { verificationSent: boolean; pendingEmail: string; expiresAt: string };
+    }>('/api/v1/auth/me/email/request-change', {
+      method: 'POST',
+      body: input,
+    });
+    return res.data;
+  }
+
+  async verifyEmailChange(input: { code: string }): Promise<AuthUser> {
+    const res = await apiRequest<{ data: { user: AuthUser } }>(
+      '/api/v1/auth/me/email/verify-change',
+      {
+        method: 'POST',
+        body: input,
+      }
+    );
+    return res.data.user;
+  }
+
+  async getSmtpSettings(workspaceId: string): Promise<SmtpSettingsDto> {
+    const res = await apiRequest<{ data: SmtpSettingsDto }>(
+      `/api/v1/workspaces/${workspaceId}/smtp`
+    );
+    return res.data;
+  }
+
+  async updateSmtpSettings(
+    workspaceId: string,
+    payload: {
+      isEnabled: boolean;
+      host: string;
+      port: number;
+      encryption: SmtpEncryptionMode;
+      username?: string;
+      password?: string;
+      clearPassword?: boolean;
+      senderName: string;
+      senderEmail: string;
+    }
+  ): Promise<SmtpSettingsDto> {
+    const res = await apiRequest<{ data: SmtpSettingsDto }>(
+      `/api/v1/workspaces/${workspaceId}/smtp`,
+      {
+        method: 'PUT',
+        body: payload,
+      }
+    );
+    return res.data;
+  }
+
+  async testSmtpSettings(
+    workspaceId: string,
+    payload: {
+      mode: 'verify' | 'send_test';
+      recipientEmail?: string;
+      draftConfig?: {
+        host: string;
+        port: number;
+        encryption: SmtpEncryptionMode;
+        username?: string;
+        password?: string;
+        senderName: string;
+        senderEmail: string;
+      };
+    }
+  ) {
+    const res = await apiRequest<{
+      data: {
+        ok: boolean;
+        mode: 'verify' | 'send_test';
+        serverBanner?: string;
+        latencyMs?: number;
+        recipientEmail?: string;
+        messageId?: string;
+      };
+    }>(`/api/v1/workspaces/${workspaceId}/smtp/test`, {
+      method: 'POST',
+      body: payload,
+    });
+    return res.data;
+  }
+
+  async requestPasswordReset(email: string): Promise<{ accepted: boolean; message: string }> {
+    const res = await apiRequest<{ data: { accepted: boolean; message: string } }>(
+      '/api/v1/auth/forgot-password',
+      {
+        method: 'POST',
+        body: { email },
+        skipRefresh: true,
+      }
+    );
+    return res.data;
+  }
+
+  async confirmPasswordReset(input: {
+    token: string;
+    newPassword: string;
+  }): Promise<{ reset: boolean; revokedSessionsCount: number }> {
+    const res = await apiRequest<{
+      data: { reset: boolean; revokedSessionsCount: number };
+    }>('/api/v1/auth/reset-password', {
+      method: 'POST',
+      body: input,
+      skipRefresh: true,
+    });
     return res.data;
   }
 }

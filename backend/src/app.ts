@@ -78,7 +78,7 @@ export function createApp(deps: { env: AppEnv; dbRuntime: DbRuntime }): Express 
   app.use((req, res, next) => {
     const isLargePayloadRoute =
       req.path.endsWith('/attachments') || req.path.endsWith('/import');
-    express.json({ limit: isLargePayloadRoute ? '25mb' : '2mb' })(req, res, next);
+    express.json({ limit: isLargePayloadRoute ? '25mb' : '5mb' })(req, res, next);
   });
   app.use(createCsrfMiddleware(allowedOrigins));
 
@@ -86,7 +86,7 @@ export function createApp(deps: { env: AppEnv; dbRuntime: DbRuntime }): Express 
   app.use('/api/v1/health', createHealthRouter(dbRuntime.pool));
 
   // Authentication, Sessions, Workspaces, Invitations & RBAC
-  app.use('/api/v1/auth', createAuthRouter(dbRuntime.db, env));
+  app.use('/api/v1/auth', createAuthRouter(dbRuntime.db, env, storage));
   app.use('/api/v1/workspaces', createWorkspacesRouter(dbRuntime.db, env));
   app.use('/api/v1/invitations', createInvitationsRouter(dbRuntime.db, env));
 
