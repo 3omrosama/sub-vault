@@ -1,0 +1,59 @@
+# Standalone isolated PostgreSQL 16 validation stack for SubVault.
+#
+# Safety guarantees:
+# - Uses an independent Compose project name (subvault-pg16-validation)
+# - Uses a dedicated ephemeral volume (subvault_pg16_validation_data)
+# - Exposes ZERO host ports (cannot collide with CasaOS PostgreSQL or host services)
+# - Runs on an internal-only Docker bridge network
+# - Requires ephemeral runtime passwords via env vars (never reads host secret files or .env)
+# - Never mounts or connects to production volumes or production credentials
+
+name: subvault-pg16-validation
+
+services:
+  postgres-pg16-val:
+    image: postgres:16-alpine
+    restart: "no"
+    environment:
+      POSTGRES_DB: subvault_pg16_validation
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PG16_VAL_ADMIN_PASSWORD:?PG16_VAL_ADMIN_PASSWORD must be set to an ephemeral password}
+    volumes:
+      - subvault_pg16_validation_data:/var/lib/postgresql/data
+    networks:
+      - pg16_validation_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d subvault_pg16_validation"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  validator-pg16:
+    build:
+      context: .
+      dockerfile: docker/pg16-validation.Dockerfile
+    restart: "no"
+    depends_on:
+      postgres-pg16-val:
+        condition: service_healthy
+    environment:
+      NODE_ENV: test
+      DB_HOST: postgres-pg16-val
+      DB_PORT: "5432"
+      DB_NAME: subvault_pg16_validation
+      DB_ADMIN_USER: postgres
+      DB_APP_USER: subvault_app
+      DB_ADMIN_PASSWORD: ${PG16_VAL_ADMIN_PASSWORD:?PG16_VAL_ADMIN_PASSWORD must be set to an ephemeral password}
+      DB_APP_PASSWORD: ${PG16_VAL_APP_PASSWORD:?PG16_VAL_APP_PASSWORD must be set to an ephemeral password}
+      MIGRATION_DATABASE_URL: postgresql://postgres:${PG16_VAL_ADMIN_PASSWORD:?PG16_VAL_ADMIN_PASSWORD must be set}@postgres-pg16-val:5432/subvault_pg16_validation
+      TEST_PG_ADMIN_URL: postgresql://postgres:${PG16_VAL_ADMIN_PASSWORD:?PG16_VAL_ADMIN_PASSWORD must be set}@postgres-pg16-val:5432/postgres
+    networks:
+      - pg16_validation_net
+
+networks:
+  pg16_validation_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  subvault_pg16_validation_data: {}

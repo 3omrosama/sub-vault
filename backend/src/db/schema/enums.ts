@@ -149,6 +149,7 @@ export const workspaceTypeEnum = pgEnum('workspace_type', ['personal', 'company'
 export const workspaceRoleEnum = pgEnum('workspace_role', [
   'owner',
   'admin',
+  'editor',
   'finance',
   'member',
   'viewer',

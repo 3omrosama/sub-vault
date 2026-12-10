@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   boolean,
   char,
   check,
@@ -16,6 +17,28 @@ import {
 import { citext } from './customTypes.js';
 import { workspaceRoleEnum, workspaceTypeEnum } from './enums.js';
 
+export const organizations = pgTable(
+  'organizations',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: varchar('name', { length: 160 }).notNull(),
+    slug: varchar('slug', { length: 80 }).notNull().unique(),
+    billingEmail: citext('billing_email'),
+    status: varchar('status', { length: 24 }).notNull().default('active'),
+    suspendedAt: timestamp('suspended_at', { withTimezone: true }),
+    notes: text('notes').notNull().default(''),
+    createdBy: uuid('created_by')
+      .notNull()
+      .references((): AnyPgColumn => users.id, { onDelete: 'restrict' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check('chk_organizations_status', sql`${t.status} IN ('active', 'suspended')`),
+    index('idx_organizations_status').on(t.status),
+  ]
+);
+
 export const users = pgTable(
   'users',
   {
@@ -28,6 +51,12 @@ export const users = pgTable(
     preferredTheme: varchar('preferred_theme', { length: 10 }).notNull().default('dark'),
     sidebarCollapsed: boolean('sidebar_collapsed').notNull().default(false),
     isActive: boolean('is_active').notNull().default(true),
+    platformRole: varchar('platform_role', { length: 24 }).notNull().default('user'),
+    organizationId: uuid('organization_id').references((): AnyPgColumn => organizations.id, {
+      onDelete: 'set null',
+    }),
+    companyRole: varchar('company_role', { length: 24 }).notNull().default('member'),
+    suspendedAt: timestamp('suspended_at', { withTimezone: true }),
     emailVerifiedAt: timestamp('email_verified_at', { withTimezone: true }),
     lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -36,20 +65,14 @@ export const users = pgTable(
   (t) => [
     check('chk_users_preferred_language', sql`${t.preferredLanguage} IN ('en', 'ar')`),
     check('chk_users_preferred_theme', sql`${t.preferredTheme} IN ('dark', 'light')`),
+    check('chk_users_platform_role', sql`${t.platformRole} IN ('super_admin', 'user')`),
+    check('chk_users_company_role', sql`${t.companyRole} IN ('company_admin', 'member')`),
+    index('idx_users_organization').on(t.organizationId),
+    index('idx_users_platform_role')
+      .on(t.platformRole)
+      .where(sql`${t.platformRole} = 'super_admin'`),
   ]
 );
-
-export const organizations = pgTable('organizations', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  name: varchar('name', { length: 160 }).notNull(),
-  slug: varchar('slug', { length: 80 }).notNull().unique(),
-  billingEmail: citext('billing_email'),
-  createdBy: uuid('created_by')
-    .notNull()
-    .references(() => users.id, { onDelete: 'restrict' }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
 
 export const workspaces = pgTable(
   'workspaces',

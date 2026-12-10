@@ -6,6 +6,7 @@ import {
   foreignKey,
   index,
   integer,
+  jsonb,
   numeric,
   pgTable,
   smallint,
@@ -62,6 +63,11 @@ export const subscriptions = pgTable(
       .array()
       .notNull()
       .default(sql`ARRAY[30, 14, 7, 3, 1]::smallint[]`),
+    reminderMode: varchar('reminder_mode', { length: 24 }).notNull().default('inherit'),
+    reminderOverrides: jsonb('reminder_overrides')
+      .$type<Record<string, 'enabled' | 'disabled'>>()
+      .notNull()
+      .default({}),
     archived: boolean('archived').notNull().default(false),
     deletedAt: timestamp('deleted_at', { withTimezone: true }),
     createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
@@ -88,6 +94,18 @@ export const subscriptions = pgTable(
     }).onDelete('restrict'),
     check('chk_subscriptions_price_nonneg', sql`${t.price} >= 0`),
     check('chk_subscriptions_tax_nonneg', sql`${t.taxAndFees} >= 0`),
+    check(
+      'chk_subscriptions_reminder_mode',
+      sql`${t.reminderMode} IN ('inherit', 'legacy_snapshot')`
+    ),
+    check(
+      'chk_subscriptions_reminder_overrides_obj',
+      sql`jsonb_typeof(${t.reminderOverrides}) = 'object'`
+    ),
+    check(
+      'chk_subscriptions_legacy_no_overrides',
+      sql`${t.reminderMode} <> 'legacy_snapshot' OR ${t.reminderOverrides} = '{}'::jsonb`
+    ),
     check(
       'chk_subscriptions_custom_cycle',
       sql`(${t.billingCycle} <> 'Custom' AND ${t.customCycleDays} IS NULL) OR (${t.billingCycle} = 'Custom' AND ${t.customCycleDays} BETWEEN 1 AND 3650)`

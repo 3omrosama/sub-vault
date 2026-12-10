@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import { Pool } from 'pg';
-import { createDbRuntime, runMigrationsWithLock, type DbRuntime } from '../db/index.js';
+import {
+  applyAppRolePrivileges,
+  createDbRuntime,
+  runMigrationsWithLock,
+  type DbRuntime,
+} from '../db/index.js';
 
 export interface TestDbContext {
   adminUrl: string;
@@ -72,17 +77,13 @@ export async function bootstrapTestDatabase(): Promise<TestDbContext> {
   // Apply real Drizzle SQL migrations via advisory-locked runner
   await runMigrationsWithLock(adminUrl);
 
-  // Grant schema/table DML rights to non-superuser app role
+  // Grant least-privilege schema/table/column/function rights matching production subvault_app
   const grantPool = new Pool({ connectionString: adminUrl, max: 2 });
+  const grantClient = await grantPool.connect();
   try {
-    await grantPool.query(`GRANT USAGE ON SCHEMA public TO "${APP_ROLE_NAME}"`);
-    await grantPool.query(
-      `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "${APP_ROLE_NAME}"`
-    );
-    await grantPool.query(
-      `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "${APP_ROLE_NAME}"`
-    );
+    await applyAppRolePrivileges(grantClient, APP_ROLE_NAME);
   } finally {
+    grantClient.release();
     await grantPool.end();
   }
 

@@ -30,7 +30,7 @@ import {
   notificationSourceEnum,
 } from './enums.js';
 import { financialObligations } from './finance.js';
-import { users, workspaces } from './identity.js';
+import { organizations, users, workspaces } from './identity.js';
 import { secretEntries } from './secrets.js';
 import { subscriptions } from './subscriptions.js';
 
@@ -183,6 +183,9 @@ export const auditLogs = pgTable(
   {
     id: uuid('id').defaultRandom().primaryKey(),
     workspaceId: uuid('workspace_id').references(() => workspaces.id, { onDelete: 'set null' }),
+    organizationId: uuid('organization_id').references(() => organizations.id, {
+      onDelete: 'set null',
+    }),
     actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
     action: varchar('action', { length: 80 }).notNull(),
     entityType: varchar('entity_type', { length: 50 }).notNull(),
@@ -196,6 +199,7 @@ export const auditLogs = pgTable(
   },
   (t) => [
     index('idx_audit_logs_ws_created').on(t.workspaceId, t.createdAt),
+    index('idx_audit_logs_org_created').on(t.organizationId, t.createdAt),
     index('idx_audit_logs_entity').on(t.entityType, t.entityId),
   ]
 );

@@ -69,27 +69,87 @@ function checkTcpPort(host: string, port: number, timeoutMs = 800): Promise<bool
   });
 }
 
-async function ensurePostgresRunning(): Promise<void> {
+function findPostgresBinDir(): string | null {
+  const candidates = [
+    '/usr/lib/postgresql/16/bin',
+    '/usr/lib/postgresql/15/bin',
+    '/usr/lib/postgresql/14/bin',
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'pg_ctl')) && fs.existsSync(path.join(dir, 'initdb'))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+function ensureBackendDependencies(): void {
+  if (!fs.existsSync(TSX_BIN) || !fs.existsSync(path.join(BACKEND_DIR, 'node_modules', 'pg'))) {
+    console.log('[SubVault Server] Installing backend dependencies...');
+    execFileSync('npm', ['--prefix', BACKEND_DIR, 'ci', '--no-audit', '--no-fund'], {
+      cwd: __dirname,
+      stdio: 'inherit',
+    });
+  }
+}
+
+async function ensurePostgresRunning(adminPassword: string): Promise<void> {
   if (await checkTcpPort('127.0.0.1', 5432)) {
     return;
   }
 
-  if (fs.existsSync(path.join(PG_DATA_DIR, 'PG_VERSION'))) {
-    try {
-      execFileSync(
-        'su',
-        [
-          '-s',
-          '/bin/sh',
-          'postgres',
-          '-c',
-          `/usr/lib/postgresql/16/bin/pg_ctl -D ${PG_DATA_DIR} -l ${PG_DATA_DIR}/logfile start`,
-        ],
-        { stdio: 'inherit' }
-      );
-    } catch (err) {
-      console.warn('[SubVault Server] Could not start PostgreSQL cluster automatically:', err);
+  const pgBin = findPostgresBinDir();
+  if (!pgBin) {
+    console.warn('[SubVault Server] No local PostgreSQL binaries found in /usr/lib/postgresql/*/bin.');
+    return;
+  }
+
+  const pgRunDir = '/tmp/pg_run';
+  fs.mkdirSync(PG_DATA_DIR, { recursive: true });
+  fs.mkdirSync(pgRunDir, { recursive: true });
+
+  try {
+    execFileSync('sh', ['-c', 'id postgres >/dev/null 2>&1 || useradd -r -M -s /bin/sh postgres'], {
+      stdio: 'inherit',
+    });
+    execFileSync('chown', ['-R', 'postgres:postgres', PG_DATA_DIR, pgRunDir], {
+      stdio: 'inherit',
+    });
+
+    if (!fs.existsSync(path.join(PG_DATA_DIR, 'PG_VERSION'))) {
+      const pwFile = '/tmp/subvault_pg_init_pw';
+      fs.writeFileSync(pwFile, `${adminPassword}\n`, { mode: 0o600 });
+      execFileSync('chown', ['postgres:postgres', pwFile], { stdio: 'inherit' });
+      try {
+        execFileSync(
+          'su',
+          [
+            '-s',
+            '/bin/sh',
+            'postgres',
+            '-c',
+            `${pgBin}/initdb -D ${PG_DATA_DIR} -U postgres --encoding=UTF8 --auth-host=scram-sha-256 --auth-local=trust --pwfile=${pwFile}`,
+          ],
+          { stdio: 'inherit' }
+        );
+      } finally {
+        fs.rmSync(pwFile, { force: true });
+      }
     }
+
+    execFileSync(
+      'su',
+      [
+        '-s',
+        '/bin/sh',
+        'postgres',
+        '-c',
+        `${pgBin}/pg_ctl -D ${PG_DATA_DIR} -o "-k ${pgRunDir} -h 127.0.0.1 -p 5432" -l ${PG_DATA_DIR}/logfile start`,
+      ],
+      { stdio: 'inherit' }
+    );
+  } catch (err) {
+    console.warn('[SubVault Server] Could not start PostgreSQL cluster automatically:', err);
   }
 
   for (let i = 0; i < 20; i += 1) {
@@ -201,10 +261,11 @@ async function waitForBackendReady(timeoutMs = 15000): Promise<void> {
 }
 
 async function startServer() {
+  ensureBackendDependencies();
   const secrets = loadOrCreatePreviewSecrets();
   const backendEnv = buildBackendEnv(secrets);
 
-  await ensurePostgresRunning();
+  await ensurePostgresRunning(backendEnv.DB_ADMIN_PASSWORD!);
   bootstrapDatabaseAndMigrations(backendEnv);
 
   const apiProc: ChildProcess = spawn(TSX_BIN, ['src/server.ts'], {

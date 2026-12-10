@@ -1,0 +1,27 @@
+# Strict allowlist BuildKit ignore file scoped exclusively to docker/pg16-validation.Dockerfile.
+# Guarantees .env, secrets/, backups/, node_modules/, dist/, and .git never enter the build context.
+*
+!docker-compose.yml
+!docker-compose.dev.yml
+!scripts/install.sh
+!backend/package.json
+!backend/package-lock.json
+!backend/tsconfig.json
+!backend/drizzle.config.ts
+!backend/src/**
+
+# Defense-in-depth explicit exclusions (blocked even if nested under backend/src)
+.env
+.env.*
+**/.env
+**/.env.*
+secrets
+secrets/**
+**/secrets/**
+backups
+backups/**
+**/backups/**
+node_modules
+**/node_modules
+**/dist
+.git

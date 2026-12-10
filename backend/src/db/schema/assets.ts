@@ -51,6 +51,11 @@ export const assets = pgTable(
       .array()
       .notNull()
       .default(sql`ARRAY[30, 14, 7, 3, 1]::smallint[]`),
+    reminderMode: varchar('reminder_mode', { length: 24 }).notNull().default('inherit'),
+    reminderOverrides: jsonb('reminder_overrides')
+      .$type<Record<string, 'enabled' | 'disabled'>>()
+      .notNull()
+      .default({}),
     notes: text('notes').notNull().default(''),
     deletedAt: timestamp('deleted_at', { withTimezone: true }),
     createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
@@ -65,6 +70,18 @@ export const assets = pgTable(
       columns: [t.providerId, t.workspaceId],
       foreignColumns: [providers.id, providers.workspaceId],
     }).onDelete('restrict'),
+    check(
+      'chk_assets_reminder_mode',
+      sql`${t.reminderMode} IN ('inherit', 'legacy_snapshot')`
+    ),
+    check(
+      'chk_assets_reminder_overrides_obj',
+      sql`jsonb_typeof(${t.reminderOverrides}) = 'object'`
+    ),
+    check(
+      'chk_assets_legacy_no_overrides',
+      sql`${t.reminderMode} <> 'legacy_snapshot' OR ${t.reminderOverrides} = '{}'::jsonb`
+    ),
     uniqueIndex('uq_assets_ws_type_canonical_active')
       .on(t.workspaceId, t.assetType, t.canonicalIdentifier)
       .where(sql`${t.deletedAt} IS NULL AND ${t.canonicalIdentifier} IS NOT NULL`),

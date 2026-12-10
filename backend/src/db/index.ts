@@ -73,6 +73,38 @@ export async function withGlobalAuditTx<T>(
   });
 }
 
+/**
+ * Executes a callback inside a PostgreSQL transaction scoped to a specific organization's audit logs.
+ */
+export async function withOrganizationAuditTx<T>(
+  db: SubVaultDb,
+  organizationId: string,
+  fn: (tx: Parameters<Parameters<SubVaultDb['transaction']>[0]>[0]) => Promise<T>
+): Promise<T> {
+  if (!UUID_REGEX.test(organizationId)) {
+    throw new Error('Invalid organizationId UUID provided to withOrganizationAuditTx.');
+  }
+
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('app.current_organization_id', ${organizationId}, true)`);
+    return fn(tx);
+  });
+}
+
+/**
+ * Executes a callback inside a PostgreSQL transaction explicitly authorized for platform-wide
+ * audit log reads/writes (must ONLY be invoked from verified Super Administrator routes or host CLIs).
+ */
+export async function withPlatformAuditTx<T>(
+  db: SubVaultDb,
+  fn: (tx: Parameters<Parameters<SubVaultDb['transaction']>[0]>[0]) => Promise<T>
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('app.allow_platform_audit', 'true', true)`);
+    return fn(tx);
+  });
+}
+
 export async function checkDbHealth(pool: Pool): Promise<{ ok: boolean; latencyMs: number }> {
   const started = Date.now();
   try {
@@ -89,9 +121,86 @@ export function getMigrationsFolder(): string {
 }
 
 /**
+ * Applies least-privilege schema, table, column, and function grants to the non-superuser
+ * application role. Explicitly excludes `public.users.platform_role` from INSERT/UPDATE grants
+ * and restricts host-only Super Administrator bootstrap/recovery functions to the DB owner.
+ */
+export async function applyAppRolePrivileges(
+  client: PoolClient,
+  roleName: string
+): Promise<void> {
+  if (!PG_IDENTIFIER_REGEX.test(roleName)) {
+    throw new Error(`Invalid PostgreSQL role identifier: ${roleName}`);
+  }
+
+  const roleIdent = `"${roleName}"`;
+
+  await client.query(`GRANT USAGE ON SCHEMA public TO ${roleIdent}`);
+  await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${roleIdent}`);
+  await client.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${roleIdent}`);
+  await client.query(
+    `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${roleIdent}`
+  );
+  await client.query(
+    `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ${roleIdent}`
+  );
+
+  // Enforce column-level UPDATE privilege boundary and revoke DELETE on public.users
+  // (INSERT remains permitted so Drizzle default-column INSERTs succeed; trg_users_protect_platform_role blocks non-'user' INSERTs.)
+  const usersColsRes = await client.query<{ column_name: string }>(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'users'
+     ORDER BY ordinal_position`
+  );
+  const userCols = usersColsRes.rows.map((row) => row.column_name);
+  if (userCols.includes('platform_role')) {
+    const updateCols = userCols
+      .filter((col) => col !== 'id' && col !== 'platform_role' && col !== 'created_at')
+      .map((col) => `"${col.replace(/"/g, '""')}"`)
+      .join(', ');
+
+    await client.query(`REVOKE UPDATE, DELETE ON TABLE public.users FROM ${roleIdent}`);
+    await client.query(`GRANT SELECT, INSERT ON TABLE public.users TO ${roleIdent}`);
+    if (updateCols) {
+      await client.query(`GRANT UPDATE (${updateCols}) ON TABLE public.users TO ${roleIdent}`);
+    }
+  }
+
+  // Enforce strict function-level privilege boundary: app role has ZERO EXECUTE privileges on platform role functions
+  const fnRes = await client.query<{ proname: string }>(
+    `SELECT p.proname
+     FROM pg_catalog.pg_proc p
+     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'public'
+       AND p.proname IN (
+         'subvault_bootstrap_super_admin',
+         'subvault_admin_set_platform_role',
+         'subvault_change_platform_role'
+       )`
+  );
+  const presentFns = new Set(fnRes.rows.map((r) => r.proname));
+  if (presentFns.has('subvault_bootstrap_super_admin')) {
+    await client.query(
+      `REVOKE ALL ON FUNCTION public.subvault_bootstrap_super_admin(public.citext, text) FROM PUBLIC, ${roleIdent}`
+    );
+  }
+  if (presentFns.has('subvault_admin_set_platform_role')) {
+    await client.query(
+      `REVOKE ALL ON FUNCTION public.subvault_admin_set_platform_role(public.citext, varchar, text) FROM PUBLIC, ${roleIdent}`
+    );
+  }
+  if (presentFns.has('subvault_change_platform_role')) {
+    await client.query(
+      `REVOKE ALL ON FUNCTION public.subvault_change_platform_role(uuid, uuid, uuid, varchar, varchar, text) FROM PUBLIC, ${roleIdent}`
+    );
+  }
+}
+
+/**
  * Idempotently creates or updates the least-privilege non-superuser PostgreSQL application role
- * (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`) and grants table/sequence DML permissions
- * so Row-Level Security is enforced automatically in production with zero manual DB setup.
+ * (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`) and grants table/column/sequence permissions
+ * so Row-Level Security and platform_role column isolation are enforced automatically in production.
  */
 export async function bootstrapAppRole(
   client: PoolClient,
@@ -129,15 +238,7 @@ export async function bootstrapAppRole(
     await client.query(`GRANT CONNECT ON DATABASE ${escapedDbIdent} TO ${roleIdent}`);
   }
 
-  await client.query(`GRANT USAGE ON SCHEMA public TO ${roleIdent}`);
-  await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${roleIdent}`);
-  await client.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${roleIdent}`);
-  await client.query(
-    `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${roleIdent}`
-  );
-  await client.query(
-    `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ${roleIdent}`
-  );
+  await applyAppRolePrivileges(client, config.roleName);
 }
 
 /**
