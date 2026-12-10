@@ -60,6 +60,65 @@ async function applySqlMigrationFile(pool: Pool, fileName: string): Promise<void
   }
 }
 
+const STAGING_DB_NAME = 'subvault_staging_0005_test';
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function dropStagingDatabase(maintUrl: string): Promise<void> {
+  const maxAttempts = 10;
+  const pollIntervalMs = 50;
+  const maxWaitPerAttemptMs = 500;
+  const cleanupPool = new Pool({ connectionString: maintUrl, max: 2 });
+
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      // Strictly scoped to STAGING_DB_NAME; never terminates sessions on any other database.
+      await cleanupPool.query(
+        `SELECT pg_terminate_backend(pid)
+         FROM pg_stat_activity
+         WHERE datname = $1 AND pid <> pg_backend_pid()`,
+        [STAGING_DB_NAME]
+      );
+
+      // Wait briefly for terminated backends to exit pg_stat_activity before DROP DATABASE.
+      const deadline = Date.now() + maxWaitPerAttemptMs;
+      let activeCount = 0;
+      while (true) {
+        const res = await cleanupPool.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt
+           FROM pg_stat_activity
+           WHERE datname = $1 AND pid <> pg_backend_pid()`,
+          [STAGING_DB_NAME]
+        );
+        activeCount = Number(res.rows[0]?.cnt ?? '0');
+        if (activeCount === 0 || Date.now() >= deadline) {
+          break;
+        }
+        await sleep(pollIntervalMs);
+      }
+
+      try {
+        await cleanupPool.query(`DROP DATABASE IF EXISTS "${STAGING_DB_NAME}"`);
+        return;
+      } catch (err) {
+        const code = getPgCode(err);
+        if (code === '55006' && attempt < maxAttempts) {
+          await sleep(Math.min(100 * attempt, 500));
+          continue;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Failed to drop isolated staging database "${STAGING_DB_NAME}" after ${attempt}/${maxAttempts} attempts (active sessions: ${activeCount}, code: ${code ?? 'unknown'}): ${message}`
+        );
+      }
+    }
+  } finally {
+    await cleanupPool.end();
+  }
+}
+
 describe('Phase 2 — Migrations 0004 + 0005 Staging Upgrade, DB-Level Security Hardening & Exploit Regressions', () => {
   let ctx: TestDbContext;
 
@@ -68,26 +127,31 @@ describe('Phase 2 — Migrations 0004 + 0005 Staging Upgrade, DB-Level Security 
   });
 
   afterAll(async () => {
-    if (ctx) {
-      await teardownTestDatabase(ctx);
+    try {
+      if (process.env.TEST_PG_ADMIN_URL || process.env.MIGRATION_DATABASE_URL) {
+        await dropStagingDatabase(getAdminMaintenanceUrl());
+      }
+    } finally {
+      if (ctx) {
+        await teardownTestDatabase(ctx);
+      }
     }
   });
 
-  it('simulates pre-0004 -> 0004 -> 0005 staging upgrade: preserves legacy reminder_days, enforces legacy_snapshot no-overrides constraint, and supports Reset to Default', async () => {
-    const stagingDb = 'subvault_staging_0005_test';
-    const maintUrl = getAdminMaintenanceUrl();
-    const maintPool = new Pool({ connectionString: maintUrl, max: 2 });
+  it(
+    'simulates pre-0004 -> 0004 -> 0005 staging upgrade: preserves legacy reminder_days, enforces legacy_snapshot no-overrides constraint, and supports Reset to Default',
+    { timeout: 30_000 },
+    async () => {
+      const stagingDb = STAGING_DB_NAME;
+      const maintUrl = getAdminMaintenanceUrl();
+      await dropStagingDatabase(maintUrl);
 
-    try {
-      await maintPool.query(
-        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
-        [stagingDb]
-      );
-      await maintPool.query(`DROP DATABASE IF EXISTS "${stagingDb}"`);
-      await maintPool.query(`CREATE DATABASE "${stagingDb}" ENCODING 'UTF8'`);
-    } finally {
-      await maintPool.end();
-    }
+      const maintPool = new Pool({ connectionString: maintUrl, max: 2 });
+      try {
+        await maintPool.query(`CREATE DATABASE "${stagingDb}" ENCODING 'UTF8'`);
+      } finally {
+        await maintPool.end();
+      }
 
     const stagingUrl = buildDbUrl(maintUrl, stagingDb);
     const stagingPool = new Pool({ connectionString: stagingUrl, max: 2 });
@@ -330,16 +394,10 @@ describe('Phase 2 — Migrations 0004 + 0005 Staging Upgrade, DB-Level Security 
         expect(errCode, `Expected check_violation for ${badJson}`).toBe('23514');
       }
     } finally {
-      await stagingPool.end();
-      const cleanupPool = new Pool({ connectionString: maintUrl, max: 2 });
       try {
-        await cleanupPool.query(
-          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
-          [stagingDb]
-        );
-        await cleanupPool.query(`DROP DATABASE IF EXISTS "${stagingDb}"`);
+        await stagingPool.end();
       } finally {
-        await cleanupPool.end();
+        await dropStagingDatabase(maintUrl);
       }
     }
   });
