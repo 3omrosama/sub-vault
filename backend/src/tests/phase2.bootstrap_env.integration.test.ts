@@ -10,25 +10,97 @@ import { createDbRuntime, runMigrationsWithLock } from '../db/index.js';
 import { providers } from '../db/schema/index.js';
 import { buildDbUrl, getAdminMaintenanceUrl } from './setup.js';
 
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getPgCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const direct = (err as { code?: unknown }).code;
+  if (typeof direct === 'string') return direct;
+  const cause = (err as { cause?: { code?: unknown } }).cause;
+  if (cause && typeof cause.code === 'string') return cause.code;
+  return undefined;
+}
+
 describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Compose Profiles', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'subvault-secrets-test-'));
   const bootDbName = 'subvault_phase2_boot_test';
   const bootRoleName = 'subvault_boot_app_test';
+  let activeBootRun: Promise<void> | null = null;
 
-  afterAll(async () => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-    const maint = new Pool({ connectionString: getAdminMaintenanceUrl(), max: 2 });
+  async function dropBootDatabaseAndRole(
+    maintUrl: string,
+    options: { dropRole: boolean }
+  ): Promise<void> {
+    const maxAttempts = 10;
+    const pollIntervalMs = 50;
+    const maxWaitPerAttemptMs = 500;
+    const maint = new Pool({ connectionString: maintUrl, max: 2 });
+
     try {
-      await maint.query(
-        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
-        [bootDbName]
-      );
-      await maint.query(`DROP DATABASE IF EXISTS "${bootDbName}"`);
-      await maint.query(`DROP ROLE IF EXISTS "${bootRoleName}"`);
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        // Strictly scoped to bootDbName; never terminates connections to any other database.
+        await maint.query(
+          `SELECT pg_terminate_backend(pid)
+           FROM pg_stat_activity
+           WHERE datname = $1 AND pid <> pg_backend_pid()`,
+          [bootDbName]
+        );
+
+        const deadline = Date.now() + maxWaitPerAttemptMs;
+        let activeCount = 0;
+        while (true) {
+          const res = await maint.query<{ cnt: string }>(
+            `SELECT count(*)::text AS cnt
+             FROM pg_stat_activity
+             WHERE datname = $1 AND pid <> pg_backend_pid()`,
+            [bootDbName]
+          );
+          activeCount = Number(res.rows[0]?.cnt ?? '0');
+          if (activeCount === 0 || Date.now() >= deadline) {
+            break;
+          }
+          await sleep(pollIntervalMs);
+        }
+
+        try {
+          await maint.query(`DROP DATABASE IF EXISTS "${bootDbName}"`);
+          break;
+        } catch (err) {
+          const code = getPgCode(err);
+          if (code === '55006' && attempt < maxAttempts) {
+            await sleep(Math.min(100 * attempt, 500));
+            continue;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          throw new Error(
+            `Failed to drop isolated test database "${bootDbName}" after ${attempt}/${maxAttempts} attempts (active sessions: ${activeCount}, code: ${code ?? 'unknown'}): ${message}`
+          );
+        }
+      }
+
+      if (options.dropRole) {
+        await maint.query(`DROP ROLE IF EXISTS "${bootRoleName}"`);
+      }
     } finally {
       await maint.end();
     }
-  });
+  }
+
+  afterAll(async () => {
+    try {
+      // If the bootstrap test timed out mid-flight, wait for its pools to drain before terminating/dropping.
+      if (activeBootRun) {
+        await activeBootRun.catch(() => undefined);
+      }
+      if (process.env.TEST_PG_ADMIN_URL || process.env.MIGRATION_DATABASE_URL) {
+        await dropBootDatabaseAndRole(getAdminMaintenanceUrl(), { dropRole: true });
+      }
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it('loads Docker Secret *_FILE credentials cleanly and rejects missing/empty secret files or insecure prod config', () => {
     const dbPassFile = path.join(tempDir, 'db_app_password');
@@ -110,59 +182,71 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     ).toThrow(/COOKIE_SECURE must be true/);
   });
 
-  it('bootstraps least-privilege non-superuser app role idempotently during runMigrationsWithLock and enforces RLS', async () => {
-    const maintUrl = getAdminMaintenanceUrl();
-    const maint = new Pool({ connectionString: maintUrl, max: 2 });
-    try {
-      await maint.query(
-        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
-        [bootDbName]
-      );
-      await maint.query(`DROP DATABASE IF EXISTS "${bootDbName}"`);
-      await maint.query(`CREATE DATABASE "${bootDbName}" ENCODING 'UTF8'`);
-    } finally {
-      await maint.end();
+  it(
+    'bootstraps least-privilege non-superuser app role idempotently during runMigrationsWithLock and enforces RLS',
+    { timeout: 30_000 },
+    async () => {
+      const run = (async () => {
+        const maintUrl = getAdminMaintenanceUrl();
+        await dropBootDatabaseAndRole(maintUrl, { dropRole: false });
+
+        const maint = new Pool({ connectionString: maintUrl, max: 2 });
+        try {
+          await maint.query(`CREATE DATABASE "${bootDbName}" ENCODING 'UTF8'`);
+        } finally {
+          await maint.end();
+        }
+
+        const adminDbUrl = buildDbUrl(maintUrl, bootDbName);
+        const appPass = crypto.randomBytes(24).toString('hex');
+
+        // Run twice to confirm full idempotency
+        await runMigrationsWithLock(adminDbUrl, { roleName: bootRoleName, password: appPass });
+        await runMigrationsWithLock(adminDbUrl, { roleName: bootRoleName, password: appPass });
+
+        // Confirm role attributes are strictly NOSUPERUSER + NOBYPASSRLS
+        const verifyPool = new Pool({ connectionString: adminDbUrl, max: 2 });
+        try {
+          const roleRes = await verifyPool.query<{
+            rolsuper: boolean;
+            rolbypassrls: boolean;
+            rolcreatedb: boolean;
+            rolcreaterole: boolean;
+          }>(
+            `SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = $1`,
+            [bootRoleName]
+          );
+          expect(roleRes.rows[0]).toEqual({
+            rolsuper: false,
+            rolbypassrls: false,
+            rolcreatedb: false,
+            rolcreaterole: false,
+          });
+        } finally {
+          await verifyPool.end();
+        }
+
+        // Confirm the bootstrapped app role connects cleanly and sees 0 rows without RLS context
+        const appUrl = buildDbUrl(maintUrl, bootDbName, bootRoleName, appPass);
+        const appRuntime = createDbRuntime(appUrl, { max: 2 });
+        try {
+          const rows = await appRuntime.db.select().from(providers);
+          expect(rows).toHaveLength(0);
+        } finally {
+          await appRuntime.pool.end();
+        }
+      })();
+
+      activeBootRun = run;
+      try {
+        await run;
+      } finally {
+        if (activeBootRun === run) {
+          activeBootRun = null;
+        }
+      }
     }
-
-    const adminDbUrl = buildDbUrl(maintUrl, bootDbName);
-    const appPass = crypto.randomBytes(24).toString('hex');
-
-    // Run twice to confirm full idempotency
-    await runMigrationsWithLock(adminDbUrl, { roleName: bootRoleName, password: appPass });
-    await runMigrationsWithLock(adminDbUrl, { roleName: bootRoleName, password: appPass });
-
-    // Confirm role attributes are strictly NOSUPERUSER + NOBYPASSRLS
-    const verifyPool = new Pool({ connectionString: adminDbUrl, max: 2 });
-    try {
-      const roleRes = await verifyPool.query<{
-        rolsuper: boolean;
-        rolbypassrls: boolean;
-        rolcreatedb: boolean;
-        rolcreaterole: boolean;
-      }>(
-        `SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = $1`,
-        [bootRoleName]
-      );
-      expect(roleRes.rows[0]).toEqual({
-        rolsuper: false,
-        rolbypassrls: false,
-        rolcreatedb: false,
-        rolcreaterole: false,
-      });
-    } finally {
-      await verifyPool.end();
-    }
-
-    // Confirm the bootstrapped app role connects cleanly and sees 0 rows without RLS context
-    const appUrl = buildDbUrl(maintUrl, bootDbName, bootRoleName, appPass);
-    const appRuntime = createDbRuntime(appUrl, { max: 2 });
-    try {
-      const rows = await appRuntime.db.select().from(providers);
-      expect(rows).toHaveLength(0);
-    } finally {
-      await appRuntime.pool.end();
-    }
-  });
+  );
 
   it('validates Production (docker-compose.yml) and Development (docker-compose.dev.yml) Compose profiles', () => {
     const repoRoot = path.resolve(process.cwd(), '..');

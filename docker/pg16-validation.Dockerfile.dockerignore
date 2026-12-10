@@ -8,6 +8,7 @@
 !backend/package-lock.json
 !backend/tsconfig.json
 !backend/drizzle.config.ts
+!backend/vitest.config.ts
 !backend/src/**
 
 # Defense-in-depth explicit exclusions (blocked even if nested under backend/src)

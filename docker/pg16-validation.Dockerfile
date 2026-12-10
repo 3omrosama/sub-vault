@@ -15,7 +15,7 @@ COPY backend/package.json backend/package-lock.json ./
 RUN npm ci
 
 # Copy backend TypeScript sources, migrations, and configuration
-COPY backend/tsconfig.json backend/drizzle.config.ts ./
+COPY backend/tsconfig.json backend/drizzle.config.ts backend/vitest.config.ts ./
 COPY backend/src ./src
 
 RUN chown -R node:node /workspace
