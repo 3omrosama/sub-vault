@@ -1,0 +1,19 @@
+SubVault — P0 SMTP Security Remediation Staging Transfer Manifest
+Archive: subvault-p0-smtp-remediation-staging.zip
+Total files: 11 (9 Modified, 2 New)
+
+STATUS    SIZE(B)  SHA256                                                            PATH
+--------  -------  ----------------------------------------------------------------  ------------------------------------------------------------
+Modified    12810  6a74774d99e112b2b78f3ee05d436b721d0903fd8b70c3d8a3c7e6b6ed726dab  backend/src/config/env.ts
+Modified     1777  f72522dedc8fdaf213cfd357a3e4a78947381e0d399fdf8bb6e3c07b6873fe2a  backend/.env.example
+Modified    25255  65f7a03cb84176a8aeb56f684b9f5cda35e2143582f447582aaadb61ce9657c5  backend/src/modules/notifications/smtp.service.ts
+Modified    11526  c29786834edbd20432216fbed5262e8079166569781f28f5e19a1c04a83defe1  backend/src/modules/notifications/notifications.service.ts
+Modified     6754  535573c1647a1ad14b9150f9115b9a34f77439de8f9a5ffaf974f9a034d8c266  backend/src/modules/notifications/notifications.routes.ts
+Modified    42595  edbbedddd6b7e6d5026fcbde57732266d0aeb72a787f3c1d1eb0fffa30a28c85  backend/src/modules/auth/auth.service.ts
+Modified    11344  951cc55bb5e9b7fd84287f43a134229c6e183697f342c1ba2ed6ce841e37c9df  backend/src/modules/auth/auth.routes.ts
+Modified    10095  eae517a96280025f61326dbf95b26e77abe13c8c4c487f737e759aafb6ca68c4  scripts/validate-pg16.sh
+Modified    31857  d09d41c5145a5460efe59c11ef0a99f1a7af4d8036dfd4a6a26853c2bd21356b  backend/src/tests/phase4.profile_smtp_reset.integration.test.ts
+New         40416  26f253f6d06697a102182db79f5f328c508eaf86379df704772c8c9ea76c3bd3  backend/src/tests/p0.smtp_isolation.unit.test.ts
+New         40179  91cfe1c5467fb5f73f8224b28bc74b9d7af0803a57a08b6ee61bdc4ccbfa2c79  backend/src/tests/p0.smtp_isolation.integration.test.ts
+
+Archive SHA256: cb73a7ab6f6964a1c84190f9a32d110c6b6486d374d15a0b0662e47e05cd41ab
