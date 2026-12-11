@@ -27,10 +27,7 @@ import { DEFAULT_WORKSPACE_CATEGORIES } from '../../shared/defaultCategories.js'
 import { AppError, badRequest, conflict, notFound, unauthorized } from '../../shared/errors.js';
 import { sendSmtpMail } from '../../shared/smtpTransport.js';
 import type { ObjectStorageDriver } from '../../shared/storage.js';
-import {
-  resolveSystemSmtpConfig,
-  sanitizeSmtpErrorMessage,
-} from '../notifications/smtp.service.js';
+import { resolveSystemSmtpConfig } from '../notifications/smtp.service.js';
 
 export interface RequestMeta {
   ipAddress: string | null;
@@ -1062,9 +1059,12 @@ export async function requestUserEmailChange(
         '</div>',
       ].join(''),
     });
-  } catch (err) {
-    const safeMsg = sanitizeSmtpErrorMessage(err, systemSmtp);
-    throw badRequest('SMTP_DELIVERY_FAILED', `Failed to send verification code email: ${safeMsg}`);
+  } catch {
+    // Never expose internal system SMTP host, port, banner, or auth details to end users.
+    throw badRequest(
+      'SMTP_DELIVERY_FAILED',
+      'Failed to send verification code email. Please try again later or contact your administrator.'
+    );
   }
 
   await writeGlobalAuditLog(db, {

@@ -818,6 +818,43 @@ describe('P0 Security Fix 1 — Cross-Tenant SMTP Isolation (CRIT-01)', () => {
       });
     expect(exfilUser.status).toBe(400);
     expect(exfilUser.body.error.code).toBe('SMTP_PASSWORD_REQUIRED_FOR_DRAFT_CHANGE');
+
+    // 5. Two-step bypass attempt via PUT /smtp changing destination without password or clearPassword=true -> BLOCKED
+    const rebindPort = await request(appWithSystemSmtp)
+      .put(`/api/v1/workspaces/${wsAId}/smtp`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(userA.cookies))
+      .set('X-CSRF-Token', userA.cookies.sv_csrf!)
+      .send({
+        host: '127.0.0.1',
+        port: companyBSmtp.port,
+        encryption: 'none',
+        username: 'smtp-a@company-a.test',
+        senderName: 'Company A Alerts',
+        senderEmail: 'alerts@company-a.test',
+        isEnabled: true,
+      });
+    expect(rebindPort.status).toBe(400);
+    expect(rebindPort.body.error.code).toBe('SMTP_PASSWORD_REQUIRED_FOR_TARGET_CHANGE');
+
+    // Non-auth-target update (senderName only) still preserves saved password cleanly
+    const benignUpdate = await request(appWithSystemSmtp)
+      .put(`/api/v1/workspaces/${wsAId}/smtp`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(userA.cookies))
+      .set('X-CSRF-Token', userA.cookies.sv_csrf!)
+      .send({
+        host: '127.0.0.1',
+        port: companyASmtp.port,
+        encryption: 'none',
+        username: 'smtp-a@company-a.test',
+        senderName: 'Company A Alerts Updated',
+        senderEmail: 'alerts@company-a.test',
+        isEnabled: true,
+      });
+    expect(benignUpdate.status).toBe(200);
+    expect(benignUpdate.body.data.hasPassword).toBe(true);
+    expect(companyBSmtp.connections).toBe(beforeBConnections);
   });
 
   it('P1 regression: redacts raw SMTP metadata on GET /notification-channels and blocks email channel shadowing on POST /notification-channels', async () => {
@@ -916,5 +953,80 @@ describe('P0 Security Fix 1 — Cross-Tenant SMTP Isolation (CRIT-01)', () => {
         userA.userId
       )
     ).rejects.toMatchObject({ statusCode: 403, code: 'ORGANIZATION_WORKSPACE_REQUIRED' });
+  });
+
+  it('P0 regression: PUT /smtp with clearPassword: true clears config_secret_id on target change and prevents old password reuse in POST /smtp/test', async () => {
+    const oldSecretA = 'CompanyALegitSmtpPass!2026';
+
+    // Confirm Company A currently has a saved config_secret_id before clearing
+    const beforeRow = await ctx.adminRuntime.pool.query<{ config_secret_id: string | null }>(
+      `SELECT config_secret_id FROM workspace_notification_channels WHERE workspace_id = $1 AND channel_type = 'email'`,
+      [wsAId]
+    );
+    expect(beforeRow.rowCount).toBe(1);
+    expect(beforeRow.rows[0]!.config_secret_id).toBeTruthy();
+
+    // Update target (port + username) with clearPassword: true -> allowed, clears config_secret_id
+    const clearAndRetarget = await request(appWithSystemSmtp)
+      .put(`/api/v1/workspaces/${wsAId}/smtp`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(userA.cookies))
+      .set('X-CSRF-Token', userA.cookies.sv_csrf!)
+      .send({
+        host: '127.0.0.1',
+        port: companyBSmtp.port,
+        encryption: 'none',
+        username: 'cleared-target-user@company-a.test',
+        clearPassword: true,
+        senderName: 'Company A Cleared',
+        senderEmail: 'alerts@company-a.test',
+        isEnabled: true,
+      });
+    expect(clearAndRetarget.status).toBe(200);
+    expect(clearAndRetarget.body.data.hasPassword).toBe(false);
+    expect(clearAndRetarget.body.data.port).toBe(companyBSmtp.port);
+
+    // Verify in PostgreSQL that config_secret_id is now NULL
+    const afterRow = await ctx.adminRuntime.pool.query<{ config_secret_id: string | null }>(
+      `SELECT config_secret_id FROM workspace_notification_channels WHERE workspace_id = $1 AND channel_type = 'email'`,
+      [wsAId]
+    );
+    expect(afterRow.rowCount).toBe(1);
+    expect(afterRow.rows[0]!.config_secret_id).toBeNull();
+
+    // Verify POST /smtp/test (send_test) against the new target NEVER sends the old encrypted password
+    const beforeBMsgCount = companyBSmtp.messages.length;
+    const testCleared = await request(appWithSystemSmtp)
+      .post(`/api/v1/workspaces/${wsAId}/smtp/test`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(userA.cookies))
+      .set('X-CSRF-Token', userA.cookies.sv_csrf!)
+      .send({ mode: 'send_test', recipientEmail: 'verify-cleared@company-a.test' });
+    expect(testCleared.status).toBe(200);
+    expect(testCleared.body.data.ok).toBe(true);
+    expect(companyBSmtp.messages.length).toBe(beforeBMsgCount + 1);
+
+    const captured = companyBSmtp.messages[companyBSmtp.messages.length - 1]!;
+    const serializedAuth = captured.authLines.join('\n');
+    expect(serializedAuth).not.toContain(oldSecretA);
+    expect(serializedAuth).not.toContain(Buffer.from(oldSecretA, 'utf8').toString('base64'));
+    expect(serializedAuth).not.toContain(
+      Buffer.from(`\u0000cleared-target-user@company-a.test\u0000${oldSecretA}`, 'utf8').toString(
+        'base64'
+      )
+    );
+    expect(serializedAuth).toContain(
+      Buffer.from('\u0000cleared-target-user@company-a.test\u0000', 'utf8').toString('base64')
+    );
+
+    // Resolved workspace SMTP config must also have password === undefined
+    const resolvedAfterClear = await resolveAuthorizedWorkspaceSmtpConfig(
+      ctx.appRuntime.db,
+      envWithSystemSmtp,
+      wsAId,
+      userA.userId
+    );
+    expect(resolvedAfterClear).not.toBeNull();
+    expect(resolvedAfterClear!.config.password).toBeUndefined();
   });
 });

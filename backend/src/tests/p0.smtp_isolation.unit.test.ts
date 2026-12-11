@@ -17,6 +17,7 @@ import {
   resolveSystemSmtpConfig,
   sanitizeSmtpErrorMessage,
   testWorkspaceSmtpSettings,
+  upsertWorkspaceSmtpSettings,
 } from '../modules/notifications/smtp.service.js';
 import { encryptSecretPayload } from '../shared/vaultCrypto.js';
 
@@ -31,10 +32,12 @@ async function startMockTcpSmtp(options?: {
 }): Promise<{
   port: number;
   messages: CapturedMessage[];
+  authLines: string[];
   connections: number;
   close: () => Promise<void>;
 }> {
   const messages: CapturedMessage[] = [];
+  const authLines: string[] = [];
   const state = { connections: 0 };
   const server = net.createServer((socket) => {
     state.connections += 1;
@@ -74,6 +77,7 @@ async function startMockTcpSmtp(options?: {
         }
         if (awaitingLoginPass) {
           awaitingLoginPass = false;
+          authLines.push(`LOGIN_PASS:${line}`);
           if (options?.rejectAuthWithSecret) {
             const plain = Buffer.from(line, 'base64').toString('utf8');
             socket.write(`535 5.7.8 Auth rejected: ${plain} (${line})\r\n`);
@@ -87,6 +91,7 @@ async function startMockTcpSmtp(options?: {
         if (upper.startsWith('EHLO') || upper.startsWith('HELO')) {
           socket.write('250-mock-unit-smtp.local\r\n250 AUTH PLAIN LOGIN\r\n');
         } else if (upper.startsWith('AUTH PLAIN')) {
+          authLines.push(line);
           if (options?.rejectAuthWithSecret) {
             socket.write(`535 5.7.8 Bad auth token ${line}\r\n`);
           } else {
@@ -126,6 +131,7 @@ async function startMockTcpSmtp(options?: {
   return {
     port,
     messages,
+    authLines,
     get connections() {
       return state.connections;
     },
@@ -148,13 +154,16 @@ function makeEnv(extra: Record<string, string> = {}): AppEnv {
 
 function createFakeSelectDb(
   resultQueue: unknown[][],
-  txResultQueue: unknown[][] = []
+  txResultQueue: unknown[][] = [],
+  options?: { updateReturning?: unknown[] }
 ): {
   db: SubVaultDb;
   queriedTables: unknown[];
   txSelectCalls: () => number;
+  updatePayloads: Record<string, unknown>[];
 } {
   const queriedTables: unknown[] = [];
+  const updatePayloads: Record<string, unknown>[] = [];
   let selectIdx = 0;
   let txSelectIdx = 0;
 
@@ -197,8 +206,15 @@ function createFakeSelectDb(
     select: () => makeSelectChain(txResultQueue, () => txSelectIdx++),
     execute: vi.fn().mockResolvedValue(undefined),
     update: vi.fn().mockReturnValue({
-      set: vi.fn().mockReturnValue({
-        where: vi.fn().mockResolvedValue(undefined),
+      set: vi.fn((payload: Record<string, unknown>) => {
+        updatePayloads.push(payload);
+        const whereResult = Promise.resolve(undefined) as Promise<undefined> & {
+          returning: ReturnType<typeof vi.fn>;
+        };
+        whereResult.returning = vi.fn().mockResolvedValue(options?.updateReturning ?? []);
+        return {
+          where: vi.fn().mockReturnValue(whereResult),
+        };
       }),
     }),
     insert: vi.fn().mockReturnValue({
@@ -213,7 +229,7 @@ function createFakeSelectDb(
     transaction: vi.fn(async (fn: (tx: typeof txMock) => Promise<unknown>) => fn(txMock)),
   } as unknown as SubVaultDb;
 
-  return { db, queriedTables, txSelectCalls: () => txSelectIdx };
+  return { db, queriedTables, txSelectCalls: () => txSelectIdx, updatePayloads };
 }
 
 describe('P0 Security Fix 1 — System SMTP & Cross-Tenant Isolation Unit Verification', () => {
@@ -472,6 +488,8 @@ describe('P0 Security Fix 1 — System SMTP & Cross-Tenant Isolation Unit Verifi
       expect(e.code).toBe('SMTP_DELIVERY_FAILED');
       expect(e.message).not.toContain(secretPass);
       expect(e.message).not.toContain(Buffer.from(secretPass, 'utf8').toString('base64'));
+      expect(e.message).not.toContain('127.0.0.1');
+      expect(e.message).not.toContain(String(rejectingSmtp.port));
     }
 
     const beforeCount = sysSmtp.messages.length;
@@ -700,6 +718,93 @@ describe('P0 Security Fix 1 — System SMTP & Cross-Tenant Isolation Unit Verifi
     );
     expect(okExplicit.ok).toBe(true);
     expect(legitExplicit.txSelectCalls()).toBe(1); // Saved secret was NOT decrypted
+
+    // 7. Two-step exfiltration bypass via upsertWorkspaceSmtpSettings (PUT /smtp) changing host/port/encryption/username without password -> FAIL CLOSED
+    for (const mutated of [
+      { host: 'attacker.invalid', port: sysSmtp.port, encryption: 'none' as const, username: 'corp-mailer@company-a.test' },
+      { host: '127.0.0.1', port: attackerSmtp.port, encryption: 'none' as const, username: 'corp-mailer@company-a.test' },
+      { host: '127.0.0.1', port: sysSmtp.port, encryption: 'starttls' as const, username: 'corp-mailer@company-a.test' },
+      { host: '127.0.0.1', port: sysSmtp.port, encryption: 'none' as const, username: 'other-user@company-a.test' },
+    ]) {
+      const fakeUpsert = createFakeSelectDb(makeAuthQueue(), [[savedChannel]]);
+      await expect(
+        upsertWorkspaceSmtpSettings(
+          fakeUpsert.db,
+          env,
+          wsId,
+          userId,
+          {
+            isEnabled: true,
+            ...mutated,
+            senderName: 'Corp Mailer',
+            senderEmail: 'alerts@company-a.test',
+          },
+          meta
+        )
+      ).rejects.toMatchObject({
+        statusCode: 400,
+        code: 'SMTP_PASSWORD_REQUIRED_FOR_TARGET_CHANGE',
+      });
+    }
+
+    // 8. PUT /smtp with clearPassword: true while changing target clears configSecretId and prevents old password reuse in POST /smtp/test
+    const clearedUpdatedChannel = {
+      ...savedChannel,
+      configSecretId: null,
+      routingConfig: {
+        host: '127.0.0.1',
+        port: attackerSmtp.port,
+        encryption: 'none' as const,
+        username: 'cleared-target-user@company-a.test',
+        senderName: 'Corp Mailer',
+        senderEmail: 'alerts@company-a.test',
+      },
+      updatedAt: new Date(),
+    };
+    const clearUpsert = createFakeSelectDb(makeAuthQueue(), [[savedChannel]], {
+      updateReturning: [clearedUpdatedChannel],
+    });
+    const clearedRes = await upsertWorkspaceSmtpSettings(
+      clearUpsert.db,
+      env,
+      wsId,
+      userId,
+      {
+        isEnabled: true,
+        host: '127.0.0.1',
+        port: attackerSmtp.port,
+        encryption: 'none',
+        username: 'cleared-target-user@company-a.test',
+        clearPassword: true,
+        senderName: 'Corp Mailer',
+        senderEmail: 'alerts@company-a.test',
+      },
+      meta
+    );
+    expect(clearedRes.hasPassword).toBe(false);
+    expect(clearUpsert.updatePayloads).toHaveLength(1);
+    expect(clearUpsert.updatePayloads[0]!.configSecretId).toBeNull();
+
+    const authCountBefore = attackerSmtp.authLines.length;
+    const testAfterClear = createFakeSelectDb(makeAuthQueue(), [[clearedUpdatedChannel]]);
+    const testClearedRes = await testWorkspaceSmtpSettings(
+      testAfterClear.db,
+      env,
+      wsId,
+      userId,
+      { mode: 'verify' },
+      meta
+    );
+    expect(testClearedRes.ok).toBe(true);
+    expect(testAfterClear.txSelectCalls()).toBe(1); // Only channel read; secret_entries/secret_versions NEVER queried
+    const newAuthLines = attackerSmtp.authLines.slice(authCountBefore).join('\n');
+    expect(newAuthLines).not.toContain('SavedCorpSmtpPass!2026');
+    expect(newAuthLines).not.toContain(
+      Buffer.from('SavedCorpSmtpPass!2026', 'utf8').toString('base64')
+    );
+    expect(newAuthLines).toContain(
+      Buffer.from('\u0000cleared-target-user@company-a.test\u0000', 'utf8').toString('base64')
+    );
   });
 
   it('redacts internal SMTP metadata in listNotificationChannels and blocks email channel shadowing in createNotificationChannel', async () => {

@@ -222,12 +222,12 @@ echo "==> [5/6] Running Phase 2 security exploit regression suite (all 5 finding
   npx vitest run src/tests/phase5.migration_0004_security.integration.test.ts
 
 echo ""
-echo "==> [6/6] Running full backend integration test suite (all 8 test files / 36 tests)..."
+echo "==> [6/6] Running full backend test suite (all Vitest test files discovered under backend/src/tests)..."
 "${COMPOSE_CMD[@]}" run --rm validator-pg16 \
   npm run test -- --fileParallelism=false
 
 echo ""
 echo "========================================================================"
 echo " SUCCESS: All PostgreSQL 16 migrations, security regressions, privilege"
-echo " checks, reminder checks, and 36 backend integration tests passed."
+echo " checks, reminder checks, and discovered backend Vitest suites passed."
 echo "========================================================================"

@@ -411,7 +411,25 @@ export async function upsertWorkspaceSmtpSettings(
     const now = new Date();
 
     const rawPassword = input.password?.trim() ?? '';
-    const usernameHint = input.username?.trim().slice(0, 120) || null;
+    const nextHost = input.host.trim();
+    const nextUsername = input.username?.trim() ?? '';
+    const usernameHint = nextUsername.slice(0, 120) || null;
+
+    if (existingChannel?.configSecretId) {
+      const savedParsed = parseRoutingConfig(existingChannel.routingConfig);
+      const targetChanged =
+        nextHost.toLowerCase() !== savedParsed.host.trim().toLowerCase() ||
+        input.port !== savedParsed.port ||
+        input.encryption !== savedParsed.encryption ||
+        nextUsername !== savedParsed.username.trim();
+
+      if (targetChanged && rawPassword.length === 0 && !input.clearPassword) {
+        throw badRequest(
+          'SMTP_PASSWORD_REQUIRED_FOR_TARGET_CHANGE',
+          'Saved SMTP credentials cannot be reused when host, port, encryption, or username is modified. Provide a new password or clear the saved password.'
+        );
+      }
+    }
 
     if (input.clearPassword) {
       configSecretId = null;
