@@ -116,6 +116,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     const env = loadEnv({
       NODE_ENV: 'production',
       CORS_ORIGIN: 'https://subvault.example.com',
+      PUBLIC_APP_URL: 'https://subvault.example.com/',
       DB_HOST: 'postgres',
       DB_PORT: '5432',
       DB_NAME: 'subvault',
@@ -132,13 +133,64 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     expect(env.JWT_SECRET).toBe('a'.repeat(48));
     expect(env.COOKIE_SECRET).toBe('b'.repeat(48));
     expect(env.VAULT_KEK).toBe('c'.repeat(64));
+    expect(env.PUBLIC_APP_URL).toBe('https://subvault.example.com');
     expect(env.COOKIE_SECURE).toBe(true);
+
+    // Production refuses to start when PUBLIC_APP_URL is omitted
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        CORS_ORIGIN: 'https://subvault.example.com',
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+        JWT_SECRET_FILE: jwtFile,
+        COOKIE_SECRET_FILE: cookieFile,
+        VAULT_KEK_FILE: vaultKekFile,
+      })
+    ).toThrow(/PUBLIC_APP_URL is required/);
+
+    // Staging also refuses to start when PUBLIC_APP_URL is omitted
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'staging',
+        CORS_ORIGIN: 'https://staging.subvault.example.com',
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+        JWT_SECRET_FILE: jwtFile,
+        COOKIE_SECRET_FILE: cookieFile,
+        VAULT_KEK_FILE: vaultKekFile,
+      })
+    ).toThrow(/PUBLIC_APP_URL is required/);
+
+    // Invalid PUBLIC_APP_URL (embedded credentials or unsupported protocol) fails loudly
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        CORS_ORIGIN: 'https://subvault.example.com',
+        PUBLIC_APP_URL: 'https://user:pass@subvault.example.com',
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+        JWT_SECRET_FILE: jwtFile,
+        COOKIE_SECRET_FILE: cookieFile,
+        VAULT_KEK_FILE: vaultKekFile,
+      })
+    ).toThrow(/embedded credentials/);
+
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        CORS_ORIGIN: 'https://subvault.example.com',
+        PUBLIC_APP_URL: 'javascript:alert(1)',
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+        JWT_SECRET_FILE: jwtFile,
+        COOKIE_SECRET_FILE: cookieFile,
+        VAULT_KEK_FILE: vaultKekFile,
+      })
+    ).toThrow(/http:\/\/ or https:\/\//);
 
     // Production refuses to start when VAULT_KEK / VAULT_KEK_FILE is omitted (no COOKIE_SECRET fallback)
     expect(() =>
       loadEnv({
         NODE_ENV: 'production',
         CORS_ORIGIN: 'https://subvault.example.com',
+        PUBLIC_APP_URL: 'https://subvault.example.com',
         DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
         JWT_SECRET_FILE: jwtFile,
         COOKIE_SECRET_FILE: cookieFile,
@@ -150,6 +202,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
       loadEnv({
         NODE_ENV: 'staging',
         CORS_ORIGIN: 'https://staging.subvault.example.com',
+        PUBLIC_APP_URL: 'https://staging.subvault.example.com',
         DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
         JWT_SECRET_FILE: jwtFile,
         COOKIE_SECRET_FILE: cookieFile,
@@ -161,6 +214,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
       loadEnv({
         NODE_ENV: 'production',
         CORS_ORIGIN: 'https://subvault.example.com',
+        PUBLIC_APP_URL: 'https://subvault.example.com',
         DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
         JWT_SECRET_FILE: path.join(tempDir, 'does_not_exist'),
         COOKIE_SECRET_FILE: cookieFile,
@@ -173,6 +227,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
       loadEnv({
         NODE_ENV: 'production',
         CORS_ORIGIN: 'https://subvault.example.com',
+        PUBLIC_APP_URL: 'https://subvault.example.com',
         DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
         JWT_SECRET_FILE: jwtFile,
         COOKIE_SECRET_FILE: cookieFile,
@@ -266,6 +321,9 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
       'service_completed_successfully'
     );
     expect(prod.services['subvault-api'].environment.COOKIE_SECURE).toBe('${COOKIE_SECURE:-false}');
+    expect(prod.services['subvault-api'].environment.PUBLIC_APP_URL).toBe(
+      '${PUBLIC_APP_URL:-http://192.168.2.251:1721}'
+    );
     expect(prod.services['subvault-api'].environment.VAULT_KEK_FILE).toBe('/run/secrets/vault_kek');
     expect(prod.services['subvault-api'].secrets).toEqual(
       expect.arrayContaining([
@@ -278,6 +336,9 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
       ])
     );
     expect(prod.services['subvault-worker'].command).toEqual(['node', 'dist/worker.js']);
+    expect(prod.services['subvault-worker'].environment.PUBLIC_APP_URL).toBe(
+      '${PUBLIC_APP_URL:-http://192.168.2.251:1721}'
+    );
     expect(prod.services['subvault-worker'].environment.VAULT_KEK_FILE).toBe(
       '/run/secrets/vault_kek'
     );
@@ -297,6 +358,12 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     expect(devRaw).not.toContain('1720');
     expect(dev.services.postgres.ports[0]).toMatch(/^127\.0\.0\.1:/);
     expect(dev.services['subvault-api'].ports[0]).toMatch(/^127\.0\.0\.1:/);
+    expect(dev.services['subvault-api'].environment.PUBLIC_APP_URL).toBe(
+      '${PUBLIC_APP_URL:-http://localhost:3000}'
+    );
+    expect(dev.services['subvault-worker'].environment.PUBLIC_APP_URL).toBe(
+      '${PUBLIC_APP_URL:-http://localhost:3000}'
+    );
     expect(dev.services['subvault-web'].ports).toEqual(['1721:80']);
     expect(dev.services['subvault-api'].depends_on['subvault-migrate'].condition).toBe(
       'service_completed_successfully'

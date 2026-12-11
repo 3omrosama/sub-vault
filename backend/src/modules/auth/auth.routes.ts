@@ -147,11 +147,10 @@ export function createAuthRouter(
   router.post('/forgot-password', passwordRecoveryLimiter, async (req, res, next) => {
     try {
       const body = forgotPasswordSchema.parse(req.body);
-      const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
       const data = await requestPasswordReset(
         db,
         env,
-        { email: body.email, originUrl: originHeader },
+        { email: body.email },
         extractRequestMeta(req)
       );
       res.status(200).json({ data });

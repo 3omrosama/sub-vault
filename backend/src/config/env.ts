@@ -47,6 +47,57 @@ function buildPostgresUrlFromParts(options: {
 
 const PG_IDENTIFIER_REGEX = /^[a-z_][a-z0-9_]{0,62}$/;
 
+export type PublicAppUrlValidationResult =
+  | { ok: true; normalized: string }
+  | { ok: false; message: string };
+
+/**
+ * Validates and normalizes PUBLIC_APP_URL for trusted link generation (e.g., password reset emails).
+ * Only http:// and https:// URLs without embedded credentials, CR/LF, whitespace, query, or hash are allowed.
+ */
+export function validatePublicAppUrl(raw: string): PublicAppUrlValidationResult {
+  if (/[\r\n]/.test(raw)) {
+    return { ok: false, message: 'PUBLIC_APP_URL must not contain CR or LF characters.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, message: 'PUBLIC_APP_URL must be a non-empty http:// or https:// URL.' };
+  }
+  if (/\s/.test(trimmed)) {
+    return { ok: false, message: 'PUBLIC_APP_URL must not contain whitespace.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, message: 'PUBLIC_APP_URL must be a valid http:// or https:// URL.' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, message: 'PUBLIC_APP_URL must use http:// or https:// protocol.' };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, message: 'PUBLIC_APP_URL must include a valid host.' };
+  }
+  if (
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    /^https?:\/\/[^/?#]*@/i.test(trimmed)
+  ) {
+    return { ok: false, message: 'PUBLIC_APP_URL must not contain embedded credentials.' };
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    return {
+      ok: false,
+      message: 'PUBLIC_APP_URL must not contain query parameters or URL fragments.',
+    };
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  return {
+    ok: true,
+    normalized: `${parsed.origin}${cleanPath}`,
+  };
+}
+
 const envSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'staging', 'production']).default('development'),
@@ -85,7 +136,22 @@ const envSchema = z
     JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
     COOKIE_SECRET: z.string().min(32, 'COOKIE_SECRET must be at least 32 characters'),
     VAULT_KEK: z.string().min(32, 'VAULT_KEK must be at least 32 characters'),
-    PUBLIC_APP_URL: z.string().optional(),
+    PUBLIC_APP_URL: z
+      .string()
+      .superRefine((val, ctx) => {
+        const result = validatePublicAppUrl(val);
+        if (!result.ok) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: result.message,
+          });
+        }
+      })
+      .transform((val) => {
+        const result = validatePublicAppUrl(val);
+        return result.ok ? result.normalized : val;
+      })
+      .optional(),
     COOKIE_SECURE: z.boolean(),
     COOKIE_SAME_SITE: z.enum(['lax', 'strict', 'none']).optional(),
     ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
@@ -137,6 +203,14 @@ const envSchema = z
       .map((o) => o.trim().toLowerCase())
       .filter(Boolean);
     const hasHttpsOrigin = origins.some((o) => o.startsWith('https://'));
+
+    if ((data.NODE_ENV === 'production' || data.NODE_ENV === 'staging') && !data.PUBLIC_APP_URL) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['PUBLIC_APP_URL'],
+        message: 'PUBLIC_APP_URL is required in staging and production environments.',
+      });
+    }
 
     if ((data.NODE_ENV === 'production' || data.NODE_ENV === 'staging') && hasHttpsOrigin && !data.COOKIE_SECURE) {
       ctx.addIssue({
@@ -277,6 +351,13 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
   const systemSmtpSenderName = source.SYSTEM_SMTP_SENDER_NAME?.trim() || undefined;
   const systemSmtpSenderEmail = resolveEnvOrFile(source, 'SYSTEM_SMTP_SENDER_EMAIL')?.toLowerCase();
 
+  const rawPublicAppUrl = source.PUBLIC_APP_URL;
+  const publicAppUrl =
+    rawPublicAppUrl !== undefined &&
+    (rawPublicAppUrl.trim().length > 0 || /[\r\n]/.test(rawPublicAppUrl))
+      ? rawPublicAppUrl
+      : undefined;
+
   const parsed = envSchema.safeParse({
     ...source,
     NODE_ENV: nodeEnv,
@@ -287,7 +368,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     JWT_SECRET: jwtSecret,
     COOKIE_SECRET: cookieSecret,
     VAULT_KEK: vaultKek,
-    PUBLIC_APP_URL: source.PUBLIC_APP_URL?.trim() || undefined,
+    PUBLIC_APP_URL: publicAppUrl,
     COOKIE_SECURE: cookieSecure,
     MINIO_USE_SSL: minioUseSsl,
     MINIO_ACCESS_KEY: minioAccessKey,

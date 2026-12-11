@@ -1,0 +1,1151 @@
+From abc3bfa512d4def6fd4f2cff80ae297a9c9d69f9 Mon Sep 17 00:00:00 2001
+From: SubVault Security Remediation <security@subvault.local>
+Date: Fri, 11 Dec 2026 21:12:23 +0000
+Subject: [PATCH] fix(security): harden password reset PUBLIC_APP_URL
+ validation and escape email HTML
+
+---
+ backend/.env.example                          |   3 +
+ backend/src/config/env.ts                     |  85 ++-
+ backend/src/modules/auth/auth.routes.ts       |   3 +-
+ backend/src/modules/auth/auth.service.ts      |  47 +-
+ .../src/modules/notifications/smtp.service.ts |   5 +-
+ backend/src/shared/html.ts                    |  15 +
+ .../p0.password_reset_security.unit.test.ts   | 504 ++++++++++++++++++
+ .../p0.smtp_isolation.integration.test.ts     |  99 ++++
+ .../src/tests/p0.smtp_isolation.unit.test.ts  |   1 +
+ .../phase2.bootstrap_env.integration.test.ts  |  67 +++
+ .../phase3.api_modules.integration.test.ts    |   2 +
+ docker-compose.dev.yml                        |   2 +
+ docker-compose.yml                            |   2 +
+ 13 files changed, 816 insertions(+), 19 deletions(-)
+ create mode 100644 backend/src/shared/html.ts
+ create mode 100644 backend/src/tests/p0.password_reset_security.unit.test.ts
+
+diff --git a/backend/.env.example b/backend/.env.example
+index 8d1c98b..e203997 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -9,6 +9,9 @@ TRUST_PROXY_HOPS=2
+ # Allowed browser origin(s), comma-separated (never use wildcard '*')
+ CORS_ORIGIN=http://localhost:3000
+ 
++# Trusted public base URL used to construct password reset links (required in staging & production; http:// or https:// only, no embedded credentials)
++PUBLIC_APP_URL=http://localhost:3000
++
+ # Database connection (supply DATABASE_URL / DATABASE_URL_FILE OR modular DB_HOST/DB_NAME/DB_*_FILE)
+ DATABASE_URL=
+ DATABASE_URL_FILE=
+diff --git a/backend/src/config/env.ts b/backend/src/config/env.ts
+index 29586be..0e02f43 100644
+--- a/backend/src/config/env.ts
++++ b/backend/src/config/env.ts
+@@ -47,6 +47,57 @@ function buildPostgresUrlFromParts(options: {
+ 
+ const PG_IDENTIFIER_REGEX = /^[a-z_][a-z0-9_]{0,62}$/;
+ 
++export type PublicAppUrlValidationResult =
++  | { ok: true; normalized: string }
++  | { ok: false; message: string };
++
++/**
++ * Validates and normalizes PUBLIC_APP_URL for trusted link generation (e.g., password reset emails).
++ * Only http:// and https:// URLs without embedded credentials, CR/LF, whitespace, query, or hash are allowed.
++ */
++export function validatePublicAppUrl(raw: string): PublicAppUrlValidationResult {
++  if (/[\r\n]/.test(raw)) {
++    return { ok: false, message: 'PUBLIC_APP_URL must not contain CR or LF characters.' };
++  }
++  const trimmed = raw.trim();
++  if (!trimmed) {
++    return { ok: false, message: 'PUBLIC_APP_URL must be a non-empty http:// or https:// URL.' };
++  }
++  if (/\s/.test(trimmed)) {
++    return { ok: false, message: 'PUBLIC_APP_URL must not contain whitespace.' };
++  }
++  let parsed: URL;
++  try {
++    parsed = new URL(trimmed);
++  } catch {
++    return { ok: false, message: 'PUBLIC_APP_URL must be a valid http:// or https:// URL.' };
++  }
++  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
++    return { ok: false, message: 'PUBLIC_APP_URL must use http:// or https:// protocol.' };
++  }
++  if (!parsed.hostname) {
++    return { ok: false, message: 'PUBLIC_APP_URL must include a valid host.' };
++  }
++  if (
++    parsed.username !== '' ||
++    parsed.password !== '' ||
++    /^https?:\/\/[^/?#]*@/i.test(trimmed)
++  ) {
++    return { ok: false, message: 'PUBLIC_APP_URL must not contain embedded credentials.' };
++  }
++  if (parsed.search !== '' || parsed.hash !== '') {
++    return {
++      ok: false,
++      message: 'PUBLIC_APP_URL must not contain query parameters or URL fragments.',
++    };
++  }
++  const cleanPath = parsed.pathname.replace(/\/+$/, '');
++  return {
++    ok: true,
++    normalized: `${parsed.origin}${cleanPath}`,
++  };
++}
++
+ const envSchema = z
+   .object({
+     NODE_ENV: z.enum(['development', 'test', 'staging', 'production']).default('development'),
+@@ -85,7 +136,22 @@ const envSchema = z
+     JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
+     COOKIE_SECRET: z.string().min(32, 'COOKIE_SECRET must be at least 32 characters'),
+     VAULT_KEK: z.string().min(32, 'VAULT_KEK must be at least 32 characters'),
+-    PUBLIC_APP_URL: z.string().optional(),
++    PUBLIC_APP_URL: z
++      .string()
++      .superRefine((val, ctx) => {
++        const result = validatePublicAppUrl(val);
++        if (!result.ok) {
++          ctx.addIssue({
++            code: z.ZodIssueCode.custom,
++            message: result.message,
++          });
++        }
++      })
++      .transform((val) => {
++        const result = validatePublicAppUrl(val);
++        return result.ok ? result.normalized : val;
++      })
++      .optional(),
+     COOKIE_SECURE: z.boolean(),
+     COOKIE_SAME_SITE: z.enum(['lax', 'strict', 'none']).optional(),
+     ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
+@@ -138,6 +204,14 @@ const envSchema = z
+       .filter(Boolean);
+     const hasHttpsOrigin = origins.some((o) => o.startsWith('https://'));
+ 
++    if ((data.NODE_ENV === 'production' || data.NODE_ENV === 'staging') && !data.PUBLIC_APP_URL) {
++      ctx.addIssue({
++        code: z.ZodIssueCode.custom,
++        path: ['PUBLIC_APP_URL'],
++        message: 'PUBLIC_APP_URL is required in staging and production environments.',
++      });
++    }
++
+     if ((data.NODE_ENV === 'production' || data.NODE_ENV === 'staging') && hasHttpsOrigin && !data.COOKIE_SECURE) {
+       ctx.addIssue({
+         code: z.ZodIssueCode.custom,
+@@ -277,6 +351,13 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
+   const systemSmtpSenderName = source.SYSTEM_SMTP_SENDER_NAME?.trim() || undefined;
+   const systemSmtpSenderEmail = resolveEnvOrFile(source, 'SYSTEM_SMTP_SENDER_EMAIL')?.toLowerCase();
+ 
++  const rawPublicAppUrl = source.PUBLIC_APP_URL;
++  const publicAppUrl =
++    rawPublicAppUrl !== undefined &&
++    (rawPublicAppUrl.trim().length > 0 || /[\r\n]/.test(rawPublicAppUrl))
++      ? rawPublicAppUrl
++      : undefined;
++
+   const parsed = envSchema.safeParse({
+     ...source,
+     NODE_ENV: nodeEnv,
+@@ -287,7 +368,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
+     JWT_SECRET: jwtSecret,
+     COOKIE_SECRET: cookieSecret,
+     VAULT_KEK: vaultKek,
+-    PUBLIC_APP_URL: source.PUBLIC_APP_URL?.trim() || undefined,
++    PUBLIC_APP_URL: publicAppUrl,
+     COOKIE_SECURE: cookieSecure,
+     MINIO_USE_SSL: minioUseSsl,
+     MINIO_ACCESS_KEY: minioAccessKey,
+diff --git a/backend/src/modules/auth/auth.routes.ts b/backend/src/modules/auth/auth.routes.ts
+index 014a127..dd4bda9 100644
+--- a/backend/src/modules/auth/auth.routes.ts
++++ b/backend/src/modules/auth/auth.routes.ts
+@@ -147,11 +147,10 @@ export function createAuthRouter(
+   router.post('/forgot-password', passwordRecoveryLimiter, async (req, res, next) => {
+     try {
+       const body = forgotPasswordSchema.parse(req.body);
+-      const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+       const data = await requestPasswordReset(
+         db,
+         env,
+-        { email: body.email, originUrl: originHeader },
++        { email: body.email },
+         extractRequestMeta(req)
+       );
+       res.status(200).json({ data });
+diff --git a/backend/src/modules/auth/auth.service.ts b/backend/src/modules/auth/auth.service.ts
+index ce88822..76c73c6 100644
+--- a/backend/src/modules/auth/auth.service.ts
++++ b/backend/src/modules/auth/auth.service.ts
+@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
+ import argon2 from 'argon2';
+ import { and, desc, eq, gt, isNull, ne, sql } from 'drizzle-orm';
+ import type { Response } from 'express';
+-import type { AppEnv } from '../../config/env.js';
++import { validatePublicAppUrl, type AppEnv } from '../../config/env.js';
+ import type { SubVaultDb } from '../../db/index.js';
+ import {
+   categories,
+@@ -25,6 +25,7 @@ import { getRolePermissions, type WorkspaceRole } from '../../rbac/permissions.j
+ import { writeAuditLog, writeGlobalAuditLog } from '../../shared/audit.js';
+ import { DEFAULT_WORKSPACE_CATEGORIES } from '../../shared/defaultCategories.js';
+ import { AppError, badRequest, conflict, notFound, unauthorized } from '../../shared/errors.js';
++import { escapeHtml } from '../../shared/html.js';
+ import { sendSmtpMail } from '../../shared/smtpTransport.js';
+ import type { ObjectStorageDriver } from '../../shared/storage.js';
+ import { resolveSystemSmtpConfig } from '../notifications/smtp.service.js';
+@@ -1053,8 +1054,8 @@ export async function requestUserEmailChange(
+       html: [
+         '<div style="font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 12px; border: 1px solid #1e293b;">',
+         '<h2 style="margin: 0 0 12px; font-size: 18px; color: #38bdf8;">Verify Your New Email Address</h2>',
+-        `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${user.fullName}</strong>, enter the 6-digit verification code below in SubVault to confirm your email change:</p>`,
+-        `<div style="padding: 16px; text-align: center; background: #1e293b; border-radius: 8px; font-family: monospace; font-size: 28px; font-weight: 700; letter-spacing: 6px; color: #f8fafc; margin-bottom: 16px;">${verificationCode}</div>`,
++        `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${escapeHtml(user.fullName)}</strong>, enter the 6-digit verification code below in SubVault to confirm your email change:</p>`,
++        `<div style="padding: 16px; text-align: center; background: #1e293b; border-radius: 8px; font-family: monospace; font-size: 28px; font-weight: 700; letter-spacing: 6px; color: #f8fafc; margin-bottom: 16px;">${escapeHtml(verificationCode)}</div>`,
+         '<p style="margin: 0; font-size: 12px; color: #94a3b8;">This code expires in 15 minutes. If you did not initiate this request, you can safely disregard this message.</p>',
+         '</div>',
+       ].join(''),
+@@ -1189,7 +1190,7 @@ export async function verifyUserEmailChange(
+ export async function requestPasswordReset(
+   db: SubVaultDb,
+   env: AppEnv,
+-  input: { email: string; originUrl?: string },
++  input: { email: string },
+   meta: RequestMeta
+ ) {
+   const normalizedEmail = input.email.trim().toLowerCase();
+@@ -1239,6 +1240,31 @@ export async function requestPasswordReset(
+     return genericResponse;
+   }
+ 
++  const publicAppUrlCheck = env.PUBLIC_APP_URL
++    ? validatePublicAppUrl(env.PUBLIC_APP_URL)
++    : ({ ok: false, message: 'PUBLIC_APP_URL is not configured.' } as const);
++
++  if (!publicAppUrlCheck.ok) {
++    // Fail closed before creating any reset token. Never trust request Origin headers or fall back to CORS_ORIGIN.
++    await writeGlobalAuditLog(db, {
++      actorUserId: user.id,
++      action: 'auth.password_reset_requested',
++      entityType: 'user',
++      entityId: user.id,
++      afterState: {
++        accountFound: true,
++        smtpDispatched: false,
++        reason: 'public_app_url_not_configured',
++      },
++      ipAddress: meta.ipAddress,
++      userAgent: meta.userAgent,
++      requestId: meta.requestId,
++    });
++    return genericResponse;
++  }
++
++  const baseAppUrl = publicAppUrlCheck.normalized;
++
+   const rawToken = generateOpaqueToken();
+   const tokenHash = hashOpaqueToken(rawToken);
+   const now = new Date();
+@@ -1260,14 +1286,9 @@ export async function requestPasswordReset(
+     });
+   });
+ 
+-  const baseAppUrl = (
+-    env.PUBLIC_APP_URL ||
+-    input.originUrl ||
+-    env.CORS_ORIGIN.split(',')[0]?.trim() ||
+-    'http://localhost:3000'
+-  ).replace(/\/+$/, '');
+-
+   const resetUrl = `${baseAppUrl}/?resetToken=${encodeURIComponent(rawToken)}`;
++  const safeFullName = escapeHtml(user.fullName);
++  const safeResetUrl = escapeHtml(resetUrl);
+   let smtpDispatched = false;
+ 
+   try {
+@@ -1287,8 +1308,8 @@ export async function requestPasswordReset(
+       html: [
+         '<div style="font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 12px; border: 1px solid #1e293b;">',
+         '<h2 style="margin: 0 0 12px; font-size: 18px; color: #38bdf8;">Reset Your SubVault Password</h2>',
+-        `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${user.fullName}</strong>, click the button below to choose a new password for your SubVault account. This link is valid for <strong>30 minutes</strong> and can only be used once.</p>`,
+-        `<div style="margin: 20px 0;"><a href="${resetUrl}" style="display: inline-block; padding: 12px 24px; background: #4f46e5; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 14px;">Reset Password</a></div>`,
++        `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${safeFullName}</strong>, click the button below to choose a new password for your SubVault account. This link is valid for <strong>30 minutes</strong> and can only be used once.</p>`,
++        `<div style="margin: 20px 0;"><a href="${safeResetUrl}" style="display: inline-block; padding: 12px 24px; background: #4f46e5; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 14px;">Reset Password</a></div>`,
+         '<p style="margin: 0; font-size: 12px; color: #94a3b8;">If you did not request a password reset, no changes have been made to your account.</p>',
+         '</div>',
+       ].join(''),
+diff --git a/backend/src/modules/notifications/smtp.service.ts b/backend/src/modules/notifications/smtp.service.ts
+index 838d1b2..7240080 100644
+--- a/backend/src/modules/notifications/smtp.service.ts
++++ b/backend/src/modules/notifications/smtp.service.ts
+@@ -14,6 +14,7 @@ import {
+ import { hasPermission, isWorkspaceRole } from '../../rbac/permissions.js';
+ import { writeAuditLog, type RequestMeta } from '../../shared/audit.js';
+ import { AppError, badRequest, forbidden } from '../../shared/errors.js';
++import { escapeHtml } from '../../shared/html.js';
+ import {
+   sendSmtpMail,
+   verifySmtpConnection,
+@@ -718,8 +719,8 @@ export async function testWorkspaceSmtpSettings(
+         '<h2 style="margin: 0 0 12px; font-size: 18px; color: #38bdf8;">SubVault — SMTP Configuration Verified</h2>',
+         '<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">This is a test email from your self-hosted <strong>SubVault</strong> deployment confirming that your outgoing email delivery is active.</p>',
+         `<div style="padding: 12px 16px; background: #1e293b; border-radius: 8px; font-size: 13px; color: #94a3b8;">`,
+-        `<div><strong>Host:</strong> ${resolvedConfig.host}:${resolvedConfig.port} (${resolvedConfig.encryption.toUpperCase()})</div>`,
+-        `<div><strong>Sender:</strong> ${resolvedConfig.senderName} &lt;${resolvedConfig.senderEmail}&gt;</div>`,
++        `<div><strong>Host:</strong> ${escapeHtml(resolvedConfig.host)}:${resolvedConfig.port} (${escapeHtml(resolvedConfig.encryption.toUpperCase())})</div>`,
++        `<div><strong>Sender:</strong> ${escapeHtml(resolvedConfig.senderName)} &lt;${escapeHtml(resolvedConfig.senderEmail)}&gt;</div>`,
+         '</div>',
+         '</div>',
+       ].join(''),
+diff --git a/backend/src/shared/html.ts b/backend/src/shared/html.ts
+new file mode 100644
+index 0000000..76e027c
+--- /dev/null
++++ b/backend/src/shared/html.ts
+@@ -0,0 +1,15 @@
++const HTML_ESCAPE_MAP: Record<string, string> = {
++  '&': '&amp;',
++  '<': '&lt;',
++  '>': '&gt;',
++  '"': '&quot;',
++  "'": '&#39;',
++};
++
++/**
++ * Escapes HTML special characters for safe interpolation inside HTML element
++ * bodies and quoted attribute values (e.g., outbound email templates).
++ */
++export function escapeHtml(value: string): string {
++  return value.replace(/[&<>"']/g, (char) => HTML_ESCAPE_MAP[char] ?? char);
++}
+diff --git a/backend/src/tests/p0.password_reset_security.unit.test.ts b/backend/src/tests/p0.password_reset_security.unit.test.ts
+new file mode 100644
+index 0000000..3c6cdfa
+--- /dev/null
++++ b/backend/src/tests/p0.password_reset_security.unit.test.ts
+@@ -0,0 +1,504 @@
++import crypto from 'node:crypto';
++import net from 'node:net';
++import argon2 from 'argon2';
++import express from 'express';
++import request from 'supertest';
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { loadEnv, validatePublicAppUrl, type AppEnv } from '../config/env.js';
++import type { SubVaultDb } from '../db/index.js';
++import { auditLogs, passwordResetTokens } from '../db/schema/index.js';
++import { createAuthRouter } from '../modules/auth/auth.routes.js';
++import { requestPasswordReset, requestUserEmailChange } from '../modules/auth/auth.service.js';
++import { testWorkspaceSmtpSettings } from '../modules/notifications/smtp.service.js';
++import { escapeHtml } from '../shared/html.js';
++import type { ObjectStorageDriver } from '../shared/storage.js';
++
++interface CapturedMessage {
++  mailFrom: string;
++  rcptTo: string[];
++  rawData: string;
++  textPart: string;
++  htmlPart: string;
++}
++
++function extractMimeParts(rawData: string): { textPart: string; htmlPart: string } {
++  const boundaryMatch = rawData.match(/boundary="([^"]+)"/i);
++  if (!boundaryMatch) {
++    return { textPart: rawData, htmlPart: '' };
++  }
++  const boundary = boundaryMatch[1]!;
++  const sections = rawData.split(`--${boundary}`);
++  let textPart = '';
++  let htmlPart = '';
++
++  for (const section of sections) {
++    const headerEnd = section.indexOf('\r\n\r\n');
++    if (headerEnd === -1) continue;
++    const headers = section.slice(0, headerEnd);
++    const body = section.slice(headerEnd + 4).trim();
++    const isBase64 = /Content-Transfer-Encoding:\s*base64/i.test(headers);
++    const decoded = isBase64
++      ? Buffer.from(body.replace(/[\r\n\s]/g, ''), 'base64').toString('utf8')
++      : body;
++
++    if (/Content-Type:\s*text\/plain/i.test(headers)) {
++      textPart = decoded;
++    } else if (/Content-Type:\s*text\/html/i.test(headers)) {
++      htmlPart = decoded;
++    }
++  }
++  return { textPart, htmlPart };
++}
++
++async function startMockSmtp(): Promise<{
++  port: number;
++  messages: CapturedMessage[];
++  close: () => Promise<void>;
++}> {
++  const messages: CapturedMessage[] = [];
++  const server = net.createServer((socket) => {
++    let buffer = '';
++    let inData = false;
++    let dataBuf = '';
++    let from = '';
++    let rcpt: string[] = [];
++
++    socket.write('220 mock-reset-security.local ESMTP\r\n');
++    socket.on('data', (chunk) => {
++      buffer += chunk.toString('utf8');
++      while (true) {
++        if (inData) {
++          const endIdx = buffer.indexOf('\r\n.\r\n');
++          if (endIdx === -1) break;
++          dataBuf += buffer.slice(0, endIdx);
++          buffer = buffer.slice(endIdx + 5);
++          inData = false;
++          const { textPart, htmlPart } = extractMimeParts(dataBuf);
++          messages.push({
++            mailFrom: from,
++            rcptTo: [...rcpt],
++            rawData: dataBuf,
++            textPart,
++            htmlPart,
++          });
++          dataBuf = '';
++          socket.write('250 2.0.0 Ok\r\n');
++          continue;
++        }
++        const nl = buffer.indexOf('\r\n');
++        if (nl === -1) break;
++        const line = buffer.slice(0, nl);
++        buffer = buffer.slice(nl + 2);
++        const upper = line.toUpperCase();
++        if (upper.startsWith('EHLO ') || upper.startsWith('HELO ')) {
++          socket.write('250-mock-reset-security.local\r\n250 AUTH PLAIN\r\n');
++        } else if (upper.startsWith('AUTH ')) {
++          socket.write('235 2.7.0 Auth ok\r\n');
++        } else if (upper.startsWith('MAIL FROM:')) {
++          from = line.slice(10).trim();
++          rcpt = [];
++          socket.write('250 2.1.0 Ok\r\n');
++        } else if (upper.startsWith('RCPT TO:')) {
++          rcpt.push(line.slice(8).trim());
++          socket.write('250 2.1.5 Ok\r\n');
++        } else if (upper === 'DATA') {
++          inData = true;
++          socket.write('354 End data with <CR><LF>.<CR><LF>\r\n');
++        } else if (upper === 'QUIT') {
++          socket.write('221 Bye\r\n');
++          socket.end();
++        } else {
++          socket.write('250 Ok\r\n');
++        }
++      }
++    });
++  });
++
++  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
++  const addr = server.address();
++  if (!addr || typeof addr === 'string') {
++    throw new Error('Failed to bind mock SMTP server');
++  }
++  return {
++    port: addr.port,
++    messages,
++    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
++  };
++}
++
++function makeEnv(extra: Record<string, string | undefined> = {}): AppEnv {
++  return loadEnv({
++    NODE_ENV: 'test',
++    DATABASE_URL: 'postgresql://subvault_app:password123456@127.0.0.1:5432/subvault_test',
++    JWT_SECRET: 'unit_test_jwt_secret_minimum_thirty_two_characters_0001',
++    COOKIE_SECRET: 'unit_test_cookie_secret_minimum_thirty_two_characters_0002',
++    VAULT_KEK: 'unit_test_vault_kek_minimum_thirty_two_characters_0003',
++    CORS_ORIGIN: 'http://cors-origin-must-not-be-used.test',
++    COOKIE_SECURE: 'false',
++    ...extra,
++  });
++}
++
++function createTrackingMockDb(selectResults: unknown[][]) {
++  let selectIdx = 0;
++  let passwordResetTokenInsertCalls = 0;
++  const auditEntries: unknown[] = [];
++
++  const makeSelectChain = () => {
++    const result = selectResults[selectIdx++] ?? [];
++    const chain: Record<string, unknown> = {};
++    chain.from = () => chain;
++    chain.innerJoin = () => chain;
++    chain.where = () => chain;
++    chain.orderBy = () => chain;
++    chain.limit = () => Promise.resolve(result);
++    chain.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
++      Promise.resolve(result).then(resolve, reject);
++    return chain;
++  };
++
++  const makeInsert = (table: unknown) => ({
++    values: (vals: unknown) => {
++      if (table === passwordResetTokens) {
++        passwordResetTokenInsertCalls += 1;
++      } else if (table === auditLogs) {
++        auditEntries.push(vals);
++      }
++      return Promise.resolve([]);
++    },
++  });
++
++  const db = {
++    select: () => makeSelectChain(),
++    insert: (table: unknown) => makeInsert(table),
++    update: () => ({
++      set: () => ({
++        where: () => Promise.resolve([]),
++      }),
++    }),
++    transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
++      const tx = {
++        execute: () => Promise.resolve([]),
++        select: () => makeSelectChain(),
++        update: () => ({
++          set: () => ({
++            where: () => Promise.resolve([]),
++          }),
++        }),
++        insert: (table: unknown) => makeInsert(table),
++      };
++      return fn(tx);
++    },
++  } as unknown as SubVaultDb;
++
++  return {
++    db,
++    getPasswordResetTokenInsertCalls: () => passwordResetTokenInsertCalls,
++    auditEntries,
++  };
++}
++
++describe('Password Reset Security, PUBLIC_APP_URL Validation & Email HTML Escaping (Unit)', () => {
++  let mockSmtp: Awaited<ReturnType<typeof startMockSmtp>>;
++
++  beforeAll(async () => {
++    mockSmtp = await startMockSmtp();
++  });
++
++  afterAll(async () => {
++    await mockSmtp.close();
++  });
++
++  it('validates PUBLIC_APP_URL strictly across protocols, embedded credentials, malformed inputs, and staging/production requirements', () => {
++    // Valid URLs normalize cleanly without trailing slashes
++    expect(validatePublicAppUrl('https://subvault.example.com')).toEqual({
++      ok: true,
++      normalized: 'https://subvault.example.com',
++    });
++    expect(validatePublicAppUrl('https://subvault.example.com///')).toEqual({
++      ok: true,
++      normalized: 'https://subvault.example.com',
++    });
++    expect(validatePublicAppUrl('http://192.168.2.251:1721/')).toEqual({
++      ok: true,
++      normalized: 'http://192.168.2.251:1721',
++    });
++    expect(validatePublicAppUrl('https://subvault.example.com/app/')).toEqual({
++      ok: true,
++      normalized: 'https://subvault.example.com/app',
++    });
++
++    // Rejects embedded credentials
++    expect(validatePublicAppUrl('https://user:pass@subvault.example.com').ok).toBe(false);
++    expect(validatePublicAppUrl('https://user@subvault.example.com').ok).toBe(false);
++    expect(validatePublicAppUrl('https://:pass@subvault.example.com').ok).toBe(false);
++    expect(validatePublicAppUrl('https://@subvault.example.com').ok).toBe(false);
++
++    // Rejects unsupported protocols
++    expect(validatePublicAppUrl('javascript:alert(1)').ok).toBe(false);
++    expect(validatePublicAppUrl('data:text/html,<script>alert(1)</script>').ok).toBe(false);
++    expect(validatePublicAppUrl('file:///etc/passwd').ok).toBe(false);
++    expect(validatePublicAppUrl('ftp://subvault.example.com').ok).toBe(false);
++
++    // Rejects malformed URLs, CR/LF, whitespace, query strings, and fragments
++    expect(validatePublicAppUrl('not-a-valid-url').ok).toBe(false);
++    expect(validatePublicAppUrl('//evil.example.com').ok).toBe(false);
++    expect(validatePublicAppUrl('https://subvault.example.com\r\nBcc:evil@attacker.test').ok).toBe(
++      false
++    );
++    expect(validatePublicAppUrl('https://subvault.example.com/path with spaces').ok).toBe(false);
++    expect(validatePublicAppUrl('https://subvault.example.com/?foo=bar').ok).toBe(false);
++    expect(validatePublicAppUrl('https://subvault.example.com/#section').ok).toBe(false);
++
++    // loadEnv requires PUBLIC_APP_URL in both production and staging
++    for (const nodeEnv of ['production', 'staging'] as const) {
++      expect(() =>
++        makeEnv({
++          NODE_ENV: nodeEnv,
++          CORS_ORIGIN: 'https://subvault.example.com',
++          COOKIE_SECURE: 'true',
++          PUBLIC_APP_URL: undefined,
++        })
++      ).toThrow(/PUBLIC_APP_URL is required/);
++
++      const okEnv = makeEnv({
++        NODE_ENV: nodeEnv,
++        CORS_ORIGIN: 'https://subvault.example.com',
++        COOKIE_SECURE: 'true',
++        PUBLIC_APP_URL: 'https://subvault.example.com/',
++      });
++      expect(okEnv.PUBLIC_APP_URL).toBe('https://subvault.example.com');
++    }
++
++    // loadEnv rejects invalid PUBLIC_APP_URL even in development/test
++    for (const badUrl of [
++      'https://admin:secret@subvault.example.com',
++      'javascript:alert(1)',
++      'not-a-url',
++      'https://subvault.example.com\nEvil: 1',
++    ]) {
++      expect(() => makeEnv({ NODE_ENV: 'test', PUBLIC_APP_URL: badUrl })).toThrow(
++        /PUBLIC_APP_URL/
++      );
++    }
++  });
++
++  it('does NOT create a password reset token or send email when PUBLIC_APP_URL is missing or invalid', async () => {
++    const userRow = {
++      id: crypto.randomUUID(),
++      email: 'victim@company.test',
++      fullName: 'Victim User',
++      isActive: true,
++      suspendedAt: null,
++    };
++    const meta = { ipAddress: '127.0.0.1', userAgent: 'vitest', requestId: crypto.randomUUID() };
++    const beforeCount = mockSmtp.messages.length;
++
++    // Case 1: PUBLIC_APP_URL omitted in test env (even though SYSTEM_SMTP_* and CORS_ORIGIN are set)
++    const missingDb = createTrackingMockDb([[userRow]]);
++    const envWithoutPublicUrl = makeEnv({
++      PUBLIC_APP_URL: undefined,
++      CORS_ORIGIN: 'https://should-never-be-used-as-fallback.test',
++      SYSTEM_SMTP_HOST: '127.0.0.1',
++      SYSTEM_SMTP_PORT: String(mockSmtp.port),
++      SYSTEM_SMTP_ENCRYPTION: 'none',
++      SYSTEM_SMTP_SENDER_NAME: 'SubVault System',
++      SYSTEM_SMTP_SENDER_EMAIL: 'no-reply@system.subvault.local',
++    });
++
++    const resMissing = await requestPasswordReset(
++      missingDb.db,
++      envWithoutPublicUrl,
++      { email: userRow.email },
++      meta
++    );
++    expect(resMissing.accepted).toBe(true);
++    expect(missingDb.getPasswordResetTokenInsertCalls()).toBe(0);
++    expect(mockSmtp.messages.length).toBe(beforeCount);
++    expect(
++      missingDb.auditEntries.some(
++        (entry) =>
++          typeof entry === 'object' &&
++          entry !== null &&
++          (entry as { afterState?: { reason?: string } }).afterState?.reason ===
++            'public_app_url_not_configured'
++      )
++    ).toBe(true);
++
++    // Case 2: Runtime defense-in-depth if env.PUBLIC_APP_URL is mutated to an invalid URL
++    const invalidDb = createTrackingMockDb([[userRow]]);
++    const mutatedEnv: AppEnv = {
++      ...envWithoutPublicUrl,
++      PUBLIC_APP_URL: 'https://attacker:pass@evil.test',
++    };
++    const resInvalid = await requestPasswordReset(
++      invalidDb.db,
++      mutatedEnv,
++      { email: userRow.email },
++      meta
++    );
++    expect(resInvalid.accepted).toBe(true);
++    expect(invalidDb.getPasswordResetTokenInsertCalls()).toBe(0);
++    expect(mockSmtp.messages.length).toBe(beforeCount);
++  });
++
++  it('ignores forged HTTP Origin headers on POST /forgot-password and builds reset URL exclusively from PUBLIC_APP_URL', async () => {
++    const userRow = {
++      id: crypto.randomUUID(),
++      email: 'origin-target@company.test',
++      fullName: 'Safe User',
++      isActive: true,
++      suspendedAt: null,
++    };
++    const mockDb = createTrackingMockDb([[userRow]]);
++    const env = makeEnv({
++      PUBLIC_APP_URL: 'https://trusted-app.subvault.test/',
++      CORS_ORIGIN: 'https://cors-other.subvault.test',
++      SYSTEM_SMTP_HOST: '127.0.0.1',
++      SYSTEM_SMTP_PORT: String(mockSmtp.port),
++      SYSTEM_SMTP_ENCRYPTION: 'none',
++      SYSTEM_SMTP_SENDER_NAME: 'SubVault System',
++      SYSTEM_SMTP_SENDER_EMAIL: 'no-reply@system.subvault.local',
++    });
++
++    const app = express();
++    app.use(express.json());
++    app.use((req, _res, next) => {
++      req.requestId = 'req-origin-poison-test';
++      next();
++    });
++    app.use('/api/v1/auth', createAuthRouter(mockDb.db, env, {} as ObjectStorageDriver));
++
++    const beforeCount = mockSmtp.messages.length;
++    const res = await request(app)
++      .post('/api/v1/auth/forgot-password')
++      .set('Origin', 'https://evil-phishing.attacker.test')
++      .set('Referer', 'https://evil-phishing.attacker.test/forgot')
++      .set('Host', 'evil-host.attacker.test')
++      .send({ email: userRow.email });
++
++    expect(res.status).toBe(200);
++    expect(res.body.data.accepted).toBe(true);
++    expect(mockDb.getPasswordResetTokenInsertCalls()).toBe(1);
++    expect(mockSmtp.messages.length).toBe(beforeCount + 1);
++
++    const msg = mockSmtp.messages[mockSmtp.messages.length - 1]!;
++    expect(msg.textPart).toContain('https://trusted-app.subvault.test/?resetToken=');
++    expect(msg.htmlPart).toContain('href="https://trusted-app.subvault.test/?resetToken=');
++    expect(msg.textPart).not.toContain('evil-phishing.attacker.test');
++    expect(msg.htmlPart).not.toContain('evil-phishing.attacker.test');
++    expect(msg.textPart).not.toContain('evil-host.attacker.test');
++    expect(msg.htmlPart).not.toContain('evil-host.attacker.test');
++    expect(msg.textPart).not.toContain('cors-other.subvault.test');
++    expect(msg.htmlPart).not.toContain('cors-other.subvault.test');
++  });
++
++  it('escapes HTML injection payloads in password reset, email change, and SMTP test HTML email templates', async () => {
++    expect(escapeHtml(`<script>alert("x" & 'y')</script>`)).toBe(
++      '&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;'
++    );
++
++    const maliciousName = `<img src=x onerror="alert(1)"> & 'Owner' <script>steal()</script>`;
++    const expectedEscapedName = escapeHtml(maliciousName);
++    const meta = { ipAddress: '127.0.0.1', userAgent: 'vitest', requestId: crypto.randomUUID() };
++    const env = makeEnv({
++      PUBLIC_APP_URL: 'https://trusted-app.subvault.test',
++      SYSTEM_SMTP_HOST: '127.0.0.1',
++      SYSTEM_SMTP_PORT: String(mockSmtp.port),
++      SYSTEM_SMTP_ENCRYPTION: 'none',
++      SYSTEM_SMTP_SENDER_NAME: 'SubVault System',
++      SYSTEM_SMTP_SENDER_EMAIL: 'no-reply@system.subvault.local',
++    });
++
++    // 1. Password reset email HTML escaping
++    const resetUser = {
++      id: crypto.randomUUID(),
++      email: 'xss-reset@company.test',
++      fullName: maliciousName,
++      isActive: true,
++      suspendedAt: null,
++    };
++    const resetDb = createTrackingMockDb([[resetUser]]);
++    const beforeReset = mockSmtp.messages.length;
++    await requestPasswordReset(resetDb.db, env, { email: resetUser.email }, meta);
++    expect(mockSmtp.messages.length).toBe(beforeReset + 1);
++
++    const resetMsg = mockSmtp.messages[mockSmtp.messages.length - 1]!;
++    expect(resetMsg.htmlPart).toContain(`<strong>${expectedEscapedName}</strong>`);
++    expect(resetMsg.htmlPart).not.toContain('<img src=x');
++    expect(resetMsg.htmlPart).not.toContain('<script>');
++    expect(resetMsg.htmlPart).toMatch(
++      /href="https:\/\/trusted-app\.subvault\.test\/\?resetToken=[^"<>]+"/
++    );
++
++    // 2. Email change verification HTML escaping
++    const passwordHash = await argon2.hash('ValidCurrentPass#2026');
++    const emailChangeUser = {
++      id: crypto.randomUUID(),
++      email: 'xss-change@company.test',
++      fullName: maliciousName,
++      passwordHash,
++      isActive: true,
++      suspendedAt: null,
++    };
++    const changeDb = createTrackingMockDb([[emailChangeUser], []]);
++    const beforeChange = mockSmtp.messages.length;
++    await requestUserEmailChange(
++      changeDb.db,
++      env,
++      emailChangeUser.id,
++      { newEmail: 'new-safe@company.test', currentPassword: 'ValidCurrentPass#2026' },
++      meta
++    );
++    expect(mockSmtp.messages.length).toBe(beforeChange + 1);
++
++    const changeMsg = mockSmtp.messages[mockSmtp.messages.length - 1]!;
++    expect(changeMsg.htmlPart).toContain(`<strong>${expectedEscapedName}</strong>`);
++    expect(changeMsg.htmlPart).not.toContain('<img src=x');
++    expect(changeMsg.htmlPart).not.toContain('<script>');
++
++    // 3. Workspace SMTP test email HTML escaping (malicious senderName)
++    const workspaceId = crypto.randomUUID();
++    const actorUserId = crypto.randomUUID();
++    const maliciousSender = `<b>Acme & "Ops"</b><script>alert('smtp')</script>`;
++    const smtpTestDb = createTrackingMockDb([
++      [
++        {
++          workspaceId,
++          workspaceArchivedAt: null,
++          organizationId: crypto.randomUUID(),
++          role: 'owner',
++          userIsActive: true,
++          userSuspendedAt: null,
++        },
++      ],
++      [{ status: 'active', suspendedAt: null }], // active organization check
++      [], // no existing saved email channel
++    ]);
++    const beforeTestEmail = mockSmtp.messages.length;
++    await testWorkspaceSmtpSettings(
++      smtpTestDb.db,
++      env,
++      workspaceId,
++      actorUserId,
++      {
++        mode: 'send_test',
++        recipientEmail: 'admin@company.test',
++        draftConfig: {
++          host: '127.0.0.1',
++          port: mockSmtp.port,
++          encryption: 'none',
++          senderName: maliciousSender,
++          senderEmail: 'alerts@company.test',
++        },
++      },
++      meta
++    );
++    expect(mockSmtp.messages.length).toBe(beforeTestEmail + 1);
++
++    const testEmailMsg = mockSmtp.messages[mockSmtp.messages.length - 1]!;
++    expect(testEmailMsg.htmlPart).toContain(escapeHtml(maliciousSender));
++    expect(testEmailMsg.htmlPart).not.toContain('<script>');
++    expect(testEmailMsg.htmlPart).not.toContain('<b>Acme');
++  });
++});
+diff --git a/backend/src/tests/p0.smtp_isolation.integration.test.ts b/backend/src/tests/p0.smtp_isolation.integration.test.ts
+index 59ce1e1..66fa06b 100644
+--- a/backend/src/tests/p0.smtp_isolation.integration.test.ts
++++ b/backend/src/tests/p0.smtp_isolation.integration.test.ts
+@@ -1087,4 +1087,103 @@ describe('P0 Security Fix 1 — Cross-Tenant SMTP Isolation (CRIT-01)', () => {
+     );
+     expect(afterRow.rows[0]?.config_secret_id).toBe(beforeSecretId);
+   });
++
++  it('ignores forged Origin header on POST /forgot-password and escapes HTML in outbound auth emails', async () => {
++    const xssFullName = `<img src=x onerror="alert(1)"> & <script>evil()</script>`;
++    const escapedFullName =
++      '&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &lt;script&gt;evil()&lt;/script&gt;';
++
++    // Update User A display name to an HTML-injection payload
++    await ctx.adminRuntime.pool.query(`UPDATE users SET full_name = $1 WHERE id = $2`, [
++      xssFullName,
++      userA.userId,
++    ]);
++
++    try {
++      const beforeCount = systemSmtpServer.messages.length;
++      const forgedOrigin = 'https://evil-attacker.phishing.test';
++
++      const resetRes = await request(appWithSystemSmtp)
++        .post('/api/v1/auth/forgot-password')
++        .set('Origin', forgedOrigin)
++        .set('Referer', `${forgedOrigin}/login`)
++        .send({ email: userA.email });
++
++      expect(resetRes.status).toBe(200);
++      expect(resetRes.body.data.accepted).toBe(true);
++      expect(systemSmtpServer.messages.length).toBe(beforeCount + 1);
++
++      const msg = systemSmtpServer.messages[systemSmtpServer.messages.length - 1]!;
++      expect(msg.decodedText).toContain(`${TRUSTED_ORIGIN}/?resetToken=`);
++      expect(msg.decodedText).not.toContain('evil-attacker.phishing.test');
++      expect(msg.decodedText).toContain(`<strong>${escapedFullName}</strong>`);
++
++      // Extract text/html section explicitly to prove no unescaped tags exist in HTML
++      const htmlBoundary = msg.rawData.match(/boundary="([^"]+)"/i)?.[1];
++      expect(htmlBoundary).toBeTruthy();
++      const htmlSection = msg.rawData
++        .split(`--${htmlBoundary!}`)
++        .find((part) => /Content-Type:\s*text\/html/i.test(part));
++      expect(htmlSection).toBeTruthy();
++      const htmlBody = Buffer.from(
++        htmlSection!.slice(htmlSection!.indexOf('\r\n\r\n') + 4).replace(/[\r\n\s]/g, ''),
++        'base64'
++      ).toString('utf8');
++      expect(htmlBody).toContain(`<strong>${escapedFullName}</strong>`);
++      expect(htmlBody).not.toContain('<script>');
++      expect(htmlBody).not.toContain('<img src=x');
++      expect(htmlBody).not.toContain('evil-attacker.phishing.test');
++    } finally {
++      await ctx.adminRuntime.pool.query(`UPDATE users SET full_name = $1 WHERE id = $2`, [
++        'Company A Owner',
++        userA.userId,
++      ]);
++    }
++  });
++
++  it('creates zero password_reset_tokens rows and sends no email when PUBLIC_APP_URL is unset', async () => {
++    const envWithoutPublicAppUrl = loadEnv({
++      NODE_ENV: 'test',
++      PORT: '4000',
++      HOST: '127.0.0.1',
++      TRUST_PROXY_HOPS: '1',
++      CORS_ORIGIN: TRUSTED_ORIGIN,
++      DATABASE_URL: ctx.appUrl,
++      JWT_SECRET: 'p0_smtp_isolation_jwt_secret_minimum_thirty_two_chars_001',
++      COOKIE_SECRET: 'p0_smtp_isolation_cookie_secret_minimum_thirty_two_chars_002',
++      VAULT_KEK: FIXED_VAULT_KEK,
++      COOKIE_SECURE: 'false',
++      STORAGE_DRIVER: 'local',
++      LOCAL_UPLOAD_DIR: '/tmp/subvault_p0_smtp_uploads',
++      AUTH_RATE_LIMIT_MAX: '500',
++      LOG_LEVEL: 'silent',
++      SYSTEM_SMTP_HOST: '127.0.0.1',
++      SYSTEM_SMTP_PORT: String(systemSmtpServer.port),
++      SYSTEM_SMTP_ENCRYPTION: 'none',
++      SYSTEM_SMTP_SENDER_NAME: 'SubVault System Mailer',
++      SYSTEM_SMTP_SENDER_EMAIL: 'no-reply@system.subvault.local',
++    });
++    const appNoPublicUrl = createApp({ env: envWithoutPublicAppUrl, dbRuntime: ctx.appRuntime });
++
++    const beforeTokens = await ctx.adminRuntime.pool.query<{ cnt: string }>(
++      `SELECT count(*)::text AS cnt FROM password_reset_tokens WHERE user_id = $1`,
++      [userA.userId]
++    );
++    const beforeMsgCount = systemSmtpServer.messages.length;
++
++    const res = await request(appNoPublicUrl)
++      .post('/api/v1/auth/forgot-password')
++      .set('Origin', 'https://attacker-should-be-ignored.test')
++      .send({ email: userA.email });
++
++    expect(res.status).toBe(200);
++    expect(res.body.data.accepted).toBe(true);
++    expect(systemSmtpServer.messages.length).toBe(beforeMsgCount);
++
++    const afterTokens = await ctx.adminRuntime.pool.query<{ cnt: string }>(
++      `SELECT count(*)::text AS cnt FROM password_reset_tokens WHERE user_id = $1`,
++      [userA.userId]
++    );
++    expect(Number(afterTokens.rows[0]?.cnt ?? '0')).toBe(Number(beforeTokens.rows[0]?.cnt ?? '0'));
++  });
+ });
+diff --git a/backend/src/tests/p0.smtp_isolation.unit.test.ts b/backend/src/tests/p0.smtp_isolation.unit.test.ts
+index e7a54fe..0752cf2 100644
+--- a/backend/src/tests/p0.smtp_isolation.unit.test.ts
++++ b/backend/src/tests/p0.smtp_isolation.unit.test.ts
+@@ -423,6 +423,7 @@ describe('P0 Security Fix 1 — System SMTP & Cross-Tenant Isolation Unit Verifi
+ 
+     const { db: dbSet } = createFakeSelectDb([[userRow]]);
+     const sysEnv = makeEnv({
++      PUBLIC_APP_URL: 'https://subvault.example.test',
+       SYSTEM_SMTP_HOST: '127.0.0.1',
+       SYSTEM_SMTP_PORT: String(sysSmtp.port),
+       SYSTEM_SMTP_ENCRYPTION: 'none',
+diff --git a/backend/src/tests/phase2.bootstrap_env.integration.test.ts b/backend/src/tests/phase2.bootstrap_env.integration.test.ts
+index f124272..80f722a 100644
+--- a/backend/src/tests/phase2.bootstrap_env.integration.test.ts
++++ b/backend/src/tests/phase2.bootstrap_env.integration.test.ts
+@@ -116,6 +116,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
+     const env = loadEnv({
+       NODE_ENV: 'production',
+       CORS_ORIGIN: 'https://subvault.example.com',
++      PUBLIC_APP_URL: 'https://subvault.example.com/',
+       DB_HOST: 'postgres',
+       DB_PORT: '5432',
+       DB_NAME: 'subvault',
+@@ -132,13 +133,64 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
+     expect(env.JWT_SECRET).toBe('a'.repeat(48));
+     expect(env.COOKIE_SECRET).toBe('b'.repeat(48));
+     expect(env.VAULT_KEK).toBe('c'.repeat(64));
++    expect(env.PUBLIC_APP_URL).toBe('https://subvault.example.com');
+     expect(env.COOKIE_SECURE).toBe(true);
+ 
++    // Production refuses to start when PUBLIC_APP_URL is omitted
++    expect(() =>
++      loadEnv({
++        NODE_ENV: 'production',
++        CORS_ORIGIN: 'https://subvault.example.com',
++        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
++        JWT_SECRET_FILE: jwtFile,
++        COOKIE_SECRET_FILE: cookieFile,
++        VAULT_KEK_FILE: vaultKekFile,
++      })
++    ).toThrow(/PUBLIC_APP_URL is required/);
++
++    // Staging also refuses to start when PUBLIC_APP_URL is omitted
++    expect(() =>
++      loadEnv({
++        NODE_ENV: 'staging',
++        CORS_ORIGIN: 'https://staging.subvault.example.com',
++        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
++        JWT_SECRET_FILE: jwtFile,
++        COOKIE_SECRET_FILE: cookieFile,
++        VAULT_KEK_FILE: vaultKekFile,
++      })
++    ).toThrow(/PUBLIC_APP_URL is required/);
++
++    // Invalid PUBLIC_APP_URL (embedded credentials or unsupported protocol) fails loudly
++    expect(() =>
++      loadEnv({
++        NODE_ENV: 'production',
++        CORS_ORIGIN: 'https://subvault.example.com',
++        PUBLIC_APP_URL: 'https://user:pass@subvault.example.com',
++        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
++        JWT_SECRET_FILE: jwtFile,
++        COOKIE_SECRET_FILE: cookieFile,
++        VAULT_KEK_FILE: vaultKekFile,
++      })
++    ).toThrow(/embedded credentials/);
++
++    expect(() =>
++      loadEnv({
++        NODE_ENV: 'production',
++        CORS_ORIGIN: 'https://subvault.example.com',
++        PUBLIC_APP_URL: 'javascript:alert(1)',
++        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
++        JWT_SECRET_FILE: jwtFile,
++        COOKIE_SECRET_FILE: cookieFile,
++        VAULT_KEK_FILE: vaultKekFile,
++      })
++    ).toThrow(/http:\/\/ or https:\/\//);
++
+     // Production refuses to start when VAULT_KEK / VAULT_KEK_FILE is omitted (no COOKIE_SECRET fallback)
+     expect(() =>
+       loadEnv({
+         NODE_ENV: 'production',
+         CORS_ORIGIN: 'https://subvault.example.com',
++        PUBLIC_APP_URL: 'https://subvault.example.com',
+         DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+         JWT_SECRET_FILE: jwtFile,
+         COOKIE_SECRET_FILE: cookieFile,
+@@ -150,6 +202,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
+       loadEnv({
+         NODE_ENV: 'staging',
+         CORS_ORIGIN: 'https://staging.subvault.example.com',
++        PUBLIC_APP_URL: 'https://staging.subvault.example.com',
+         DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+         JWT_SECRET_FILE: jwtFile,
+         COOKIE_SECRET_FILE: cookieFile,
+@@ -161,6 +214,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
+       loadEnv({
+         NODE_ENV: 'production',
+         CORS_ORIGIN: 'https://subvault.example.com',
++        PUBLIC_APP_URL: 'https://subvault.example.com',
+         DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+         JWT_SECRET_FILE: path.join(tempDir, 'does_not_exist'),
+         COOKIE_SECRET_FILE: cookieFile,
+@@ -173,6 +227,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
+       loadEnv({
+         NODE_ENV: 'production',
+         CORS_ORIGIN: 'https://subvault.example.com',
++        PUBLIC_APP_URL: 'https://subvault.example.com',
+         DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+         JWT_SECRET_FILE: jwtFile,
+         COOKIE_SECRET_FILE: cookieFile,
+@@ -266,6 +321,9 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
+       'service_completed_successfully'
+     );
+     expect(prod.services['subvault-api'].environment.COOKIE_SECURE).toBe('${COOKIE_SECURE:-false}');
++    expect(prod.services['subvault-api'].environment.PUBLIC_APP_URL).toBe(
++      '${PUBLIC_APP_URL:-http://192.168.2.251:1721}'
++    );
+     expect(prod.services['subvault-api'].environment.VAULT_KEK_FILE).toBe('/run/secrets/vault_kek');
+     expect(prod.services['subvault-api'].secrets).toEqual(
+       expect.arrayContaining([
+@@ -278,6 +336,9 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
+       ])
+     );
+     expect(prod.services['subvault-worker'].command).toEqual(['node', 'dist/worker.js']);
++    expect(prod.services['subvault-worker'].environment.PUBLIC_APP_URL).toBe(
++      '${PUBLIC_APP_URL:-http://192.168.2.251:1721}'
++    );
+     expect(prod.services['subvault-worker'].environment.VAULT_KEK_FILE).toBe(
+       '/run/secrets/vault_kek'
+     );
+@@ -297,6 +358,12 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
+     expect(devRaw).not.toContain('1720');
+     expect(dev.services.postgres.ports[0]).toMatch(/^127\.0\.0\.1:/);
+     expect(dev.services['subvault-api'].ports[0]).toMatch(/^127\.0\.0\.1:/);
++    expect(dev.services['subvault-api'].environment.PUBLIC_APP_URL).toBe(
++      '${PUBLIC_APP_URL:-http://localhost:3000}'
++    );
++    expect(dev.services['subvault-worker'].environment.PUBLIC_APP_URL).toBe(
++      '${PUBLIC_APP_URL:-http://localhost:3000}'
++    );
+     expect(dev.services['subvault-web'].ports).toEqual(['1721:80']);
+     expect(dev.services['subvault-api'].depends_on['subvault-migrate'].condition).toBe(
+       'service_completed_successfully'
+diff --git a/backend/src/tests/phase3.api_modules.integration.test.ts b/backend/src/tests/phase3.api_modules.integration.test.ts
+index 59d65cd..6ee01cd 100644
+--- a/backend/src/tests/phase3.api_modules.integration.test.ts
++++ b/backend/src/tests/phase3.api_modules.integration.test.ts
+@@ -94,6 +94,7 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
+       HOST: '127.0.0.1',
+       TRUST_PROXY_HOPS: '1',
+       CORS_ORIGIN: TRUSTED_ORIGIN,
++      PUBLIC_APP_URL: TRUSTED_ORIGIN,
+       DATABASE_URL: ctx.appUrl,
+       JWT_SECRET: 'test_jwt_secret_minimum_thirty_two_characters_long_001',
+       COOKIE_SECRET: 'test_cookie_secret_minimum_thirty_two_characters_long_002',
+@@ -148,6 +149,7 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
+     const lanEnv = loadEnv({
+       NODE_ENV: 'production',
+       CORS_ORIGIN: 'http://192.168.2.251:1721',
++      PUBLIC_APP_URL: 'http://192.168.2.251:1721',
+       DATABASE_URL: ctx.appUrl,
+       JWT_SECRET: 'prod_lan_jwt_secret_minimum_thirty_two_characters_long_001',
+       COOKIE_SECRET: 'prod_lan_cookie_secret_minimum_thirty_two_characters_long_002',
+diff --git a/docker-compose.dev.yml b/docker-compose.dev.yml
+index 983efcf..c681373 100644
+--- a/docker-compose.dev.yml
++++ b/docker-compose.dev.yml
+@@ -97,6 +97,7 @@ services:
+       PORT: "4000"
+       TRUST_PROXY_HOPS: "1"
+       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://localhost:1721}
++      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:3000}
+       COOKIE_SECURE: "false"
+       LOG_LEVEL: debug
+       DB_HOST: postgres
+@@ -140,6 +141,7 @@ services:
+       LOG_LEVEL: debug
+       WORKER_INTERVAL_MS: ${WORKER_INTERVAL_MS:-30000}
+       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://localhost:1721}
++      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:3000}
+       COOKIE_SECURE: "false"
+       DB_HOST: postgres
+       DB_PORT: "5432"
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 68e2554..1e66325 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -106,6 +106,7 @@ services:
+       PORT: "4000"
+       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
+       CORS_ORIGIN: ${CORS_ORIGIN:-http://192.168.2.251:1721}
++      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://192.168.2.251:1721}
+       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+       LOG_LEVEL: ${LOG_LEVEL:-info}
+       DB_HOST: postgres
+@@ -156,6 +157,7 @@ services:
+       LOG_LEVEL: ${LOG_LEVEL:-info}
+       WORKER_INTERVAL_MS: ${WORKER_INTERVAL_MS:-60000}
+       CORS_ORIGIN: ${CORS_ORIGIN:-http://192.168.2.251:1721}
++      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://192.168.2.251:1721}
+       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+       DB_HOST: postgres
+       DB_PORT: "5432"
+-- 
+2.34.1
+

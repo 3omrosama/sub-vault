@@ -423,6 +423,7 @@ describe('P0 Security Fix 1 — System SMTP & Cross-Tenant Isolation Unit Verifi
 
     const { db: dbSet } = createFakeSelectDb([[userRow]]);
     const sysEnv = makeEnv({
+      PUBLIC_APP_URL: 'https://subvault.example.test',
       SYSTEM_SMTP_HOST: '127.0.0.1',
       SYSTEM_SMTP_PORT: String(sysSmtp.port),
       SYSTEM_SMTP_ENCRYPTION: 'none',

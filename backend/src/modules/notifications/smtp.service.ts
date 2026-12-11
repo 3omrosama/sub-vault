@@ -14,6 +14,7 @@ import {
 import { hasPermission, isWorkspaceRole } from '../../rbac/permissions.js';
 import { writeAuditLog, type RequestMeta } from '../../shared/audit.js';
 import { AppError, badRequest, forbidden } from '../../shared/errors.js';
+import { escapeHtml } from '../../shared/html.js';
 import {
   sendSmtpMail,
   verifySmtpConnection,
@@ -718,8 +719,8 @@ export async function testWorkspaceSmtpSettings(
         '<h2 style="margin: 0 0 12px; font-size: 18px; color: #38bdf8;">SubVault — SMTP Configuration Verified</h2>',
         '<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">This is a test email from your self-hosted <strong>SubVault</strong> deployment confirming that your outgoing email delivery is active.</p>',
         `<div style="padding: 12px 16px; background: #1e293b; border-radius: 8px; font-size: 13px; color: #94a3b8;">`,
-        `<div><strong>Host:</strong> ${resolvedConfig.host}:${resolvedConfig.port} (${resolvedConfig.encryption.toUpperCase()})</div>`,
-        `<div><strong>Sender:</strong> ${resolvedConfig.senderName} &lt;${resolvedConfig.senderEmail}&gt;</div>`,
+        `<div><strong>Host:</strong> ${escapeHtml(resolvedConfig.host)}:${resolvedConfig.port} (${escapeHtml(resolvedConfig.encryption.toUpperCase())})</div>`,
+        `<div><strong>Sender:</strong> ${escapeHtml(resolvedConfig.senderName)} &lt;${escapeHtml(resolvedConfig.senderEmail)}&gt;</div>`,
         '</div>',
         '</div>',
       ].join(''),

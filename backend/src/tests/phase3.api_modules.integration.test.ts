@@ -94,6 +94,7 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
       HOST: '127.0.0.1',
       TRUST_PROXY_HOPS: '1',
       CORS_ORIGIN: TRUSTED_ORIGIN,
+      PUBLIC_APP_URL: TRUSTED_ORIGIN,
       DATABASE_URL: ctx.appUrl,
       JWT_SECRET: 'test_jwt_secret_minimum_thirty_two_characters_long_001',
       COOKIE_SECRET: 'test_cookie_secret_minimum_thirty_two_characters_long_002',
@@ -148,6 +149,7 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
     const lanEnv = loadEnv({
       NODE_ENV: 'production',
       CORS_ORIGIN: 'http://192.168.2.251:1721',
+      PUBLIC_APP_URL: 'http://192.168.2.251:1721',
       DATABASE_URL: ctx.appUrl,
       JWT_SECRET: 'prod_lan_jwt_secret_minimum_thirty_two_characters_long_001',
       COOKIE_SECRET: 'prod_lan_cookie_secret_minimum_thirty_two_characters_long_002',

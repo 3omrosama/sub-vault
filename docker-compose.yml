@@ -106,6 +106,7 @@ services:
       PORT: "4000"
       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://192.168.2.251:1721}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://192.168.2.251:1721}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DB_HOST: postgres
@@ -156,6 +157,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       WORKER_INTERVAL_MS: ${WORKER_INTERVAL_MS:-60000}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://192.168.2.251:1721}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://192.168.2.251:1721}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       DB_HOST: postgres
       DB_PORT: "5432"

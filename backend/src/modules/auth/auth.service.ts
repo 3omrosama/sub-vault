@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import argon2 from 'argon2';
 import { and, desc, eq, gt, isNull, ne, sql } from 'drizzle-orm';
 import type { Response } from 'express';
-import type { AppEnv } from '../../config/env.js';
+import { validatePublicAppUrl, type AppEnv } from '../../config/env.js';
 import type { SubVaultDb } from '../../db/index.js';
 import {
   categories,
@@ -25,6 +25,7 @@ import { getRolePermissions, type WorkspaceRole } from '../../rbac/permissions.j
 import { writeAuditLog, writeGlobalAuditLog } from '../../shared/audit.js';
 import { DEFAULT_WORKSPACE_CATEGORIES } from '../../shared/defaultCategories.js';
 import { AppError, badRequest, conflict, notFound, unauthorized } from '../../shared/errors.js';
+import { escapeHtml } from '../../shared/html.js';
 import { sendSmtpMail } from '../../shared/smtpTransport.js';
 import type { ObjectStorageDriver } from '../../shared/storage.js';
 import { resolveSystemSmtpConfig } from '../notifications/smtp.service.js';
@@ -1053,8 +1054,8 @@ export async function requestUserEmailChange(
       html: [
         '<div style="font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 12px; border: 1px solid #1e293b;">',
         '<h2 style="margin: 0 0 12px; font-size: 18px; color: #38bdf8;">Verify Your New Email Address</h2>',
-        `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${user.fullName}</strong>, enter the 6-digit verification code below in SubVault to confirm your email change:</p>`,
-        `<div style="padding: 16px; text-align: center; background: #1e293b; border-radius: 8px; font-family: monospace; font-size: 28px; font-weight: 700; letter-spacing: 6px; color: #f8fafc; margin-bottom: 16px;">${verificationCode}</div>`,
+        `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${escapeHtml(user.fullName)}</strong>, enter the 6-digit verification code below in SubVault to confirm your email change:</p>`,
+        `<div style="padding: 16px; text-align: center; background: #1e293b; border-radius: 8px; font-family: monospace; font-size: 28px; font-weight: 700; letter-spacing: 6px; color: #f8fafc; margin-bottom: 16px;">${escapeHtml(verificationCode)}</div>`,
         '<p style="margin: 0; font-size: 12px; color: #94a3b8;">This code expires in 15 minutes. If you did not initiate this request, you can safely disregard this message.</p>',
         '</div>',
       ].join(''),
@@ -1189,7 +1190,7 @@ export async function verifyUserEmailChange(
 export async function requestPasswordReset(
   db: SubVaultDb,
   env: AppEnv,
-  input: { email: string; originUrl?: string },
+  input: { email: string },
   meta: RequestMeta
 ) {
   const normalizedEmail = input.email.trim().toLowerCase();
@@ -1239,6 +1240,31 @@ export async function requestPasswordReset(
     return genericResponse;
   }
 
+  const publicAppUrlCheck = env.PUBLIC_APP_URL
+    ? validatePublicAppUrl(env.PUBLIC_APP_URL)
+    : ({ ok: false, message: 'PUBLIC_APP_URL is not configured.' } as const);
+
+  if (!publicAppUrlCheck.ok) {
+    // Fail closed before creating any reset token. Never trust request Origin headers or fall back to CORS_ORIGIN.
+    await writeGlobalAuditLog(db, {
+      actorUserId: user.id,
+      action: 'auth.password_reset_requested',
+      entityType: 'user',
+      entityId: user.id,
+      afterState: {
+        accountFound: true,
+        smtpDispatched: false,
+        reason: 'public_app_url_not_configured',
+      },
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+    return genericResponse;
+  }
+
+  const baseAppUrl = publicAppUrlCheck.normalized;
+
   const rawToken = generateOpaqueToken();
   const tokenHash = hashOpaqueToken(rawToken);
   const now = new Date();
@@ -1260,14 +1286,9 @@ export async function requestPasswordReset(
     });
   });
 
-  const baseAppUrl = (
-    env.PUBLIC_APP_URL ||
-    input.originUrl ||
-    env.CORS_ORIGIN.split(',')[0]?.trim() ||
-    'http://localhost:3000'
-  ).replace(/\/+$/, '');
-
   const resetUrl = `${baseAppUrl}/?resetToken=${encodeURIComponent(rawToken)}`;
+  const safeFullName = escapeHtml(user.fullName);
+  const safeResetUrl = escapeHtml(resetUrl);
   let smtpDispatched = false;
 
   try {
@@ -1287,8 +1308,8 @@ export async function requestPasswordReset(
       html: [
         '<div style="font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 12px; border: 1px solid #1e293b;">',
         '<h2 style="margin: 0 0 12px; font-size: 18px; color: #38bdf8;">Reset Your SubVault Password</h2>',
-        `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${user.fullName}</strong>, click the button below to choose a new password for your SubVault account. This link is valid for <strong>30 minutes</strong> and can only be used once.</p>`,
-        `<div style="margin: 20px 0;"><a href="${resetUrl}" style="display: inline-block; padding: 12px 24px; background: #4f46e5; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 14px;">Reset Password</a></div>`,
+        `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${safeFullName}</strong>, click the button below to choose a new password for your SubVault account. This link is valid for <strong>30 minutes</strong> and can only be used once.</p>`,
+        `<div style="margin: 20px 0;"><a href="${safeResetUrl}" style="display: inline-block; padding: 12px 24px; background: #4f46e5; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 14px;">Reset Password</a></div>`,
         '<p style="margin: 0; font-size: 12px; color: #94a3b8;">If you did not request a password reset, no changes have been made to your account.</p>',
         '</div>',
       ].join(''),

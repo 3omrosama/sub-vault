@@ -1087,4 +1087,103 @@ describe('P0 Security Fix 1 — Cross-Tenant SMTP Isolation (CRIT-01)', () => {
     );
     expect(afterRow.rows[0]?.config_secret_id).toBe(beforeSecretId);
   });
+
+  it('ignores forged Origin header on POST /forgot-password and escapes HTML in outbound auth emails', async () => {
+    const xssFullName = `<img src=x onerror="alert(1)"> & <script>evil()</script>`;
+    const escapedFullName =
+      '&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &lt;script&gt;evil()&lt;/script&gt;';
+
+    // Update User A display name to an HTML-injection payload
+    await ctx.adminRuntime.pool.query(`UPDATE users SET full_name = $1 WHERE id = $2`, [
+      xssFullName,
+      userA.userId,
+    ]);
+
+    try {
+      const beforeCount = systemSmtpServer.messages.length;
+      const forgedOrigin = 'https://evil-attacker.phishing.test';
+
+      const resetRes = await request(appWithSystemSmtp)
+        .post('/api/v1/auth/forgot-password')
+        .set('Origin', forgedOrigin)
+        .set('Referer', `${forgedOrigin}/login`)
+        .send({ email: userA.email });
+
+      expect(resetRes.status).toBe(200);
+      expect(resetRes.body.data.accepted).toBe(true);
+      expect(systemSmtpServer.messages.length).toBe(beforeCount + 1);
+
+      const msg = systemSmtpServer.messages[systemSmtpServer.messages.length - 1]!;
+      expect(msg.decodedText).toContain(`${TRUSTED_ORIGIN}/?resetToken=`);
+      expect(msg.decodedText).not.toContain('evil-attacker.phishing.test');
+      expect(msg.decodedText).toContain(`<strong>${escapedFullName}</strong>`);
+
+      // Extract text/html section explicitly to prove no unescaped tags exist in HTML
+      const htmlBoundary = msg.rawData.match(/boundary="([^"]+)"/i)?.[1];
+      expect(htmlBoundary).toBeTruthy();
+      const htmlSection = msg.rawData
+        .split(`--${htmlBoundary!}`)
+        .find((part) => /Content-Type:\s*text\/html/i.test(part));
+      expect(htmlSection).toBeTruthy();
+      const htmlBody = Buffer.from(
+        htmlSection!.slice(htmlSection!.indexOf('\r\n\r\n') + 4).replace(/[\r\n\s]/g, ''),
+        'base64'
+      ).toString('utf8');
+      expect(htmlBody).toContain(`<strong>${escapedFullName}</strong>`);
+      expect(htmlBody).not.toContain('<script>');
+      expect(htmlBody).not.toContain('<img src=x');
+      expect(htmlBody).not.toContain('evil-attacker.phishing.test');
+    } finally {
+      await ctx.adminRuntime.pool.query(`UPDATE users SET full_name = $1 WHERE id = $2`, [
+        'Company A Owner',
+        userA.userId,
+      ]);
+    }
+  });
+
+  it('creates zero password_reset_tokens rows and sends no email when PUBLIC_APP_URL is unset', async () => {
+    const envWithoutPublicAppUrl = loadEnv({
+      NODE_ENV: 'test',
+      PORT: '4000',
+      HOST: '127.0.0.1',
+      TRUST_PROXY_HOPS: '1',
+      CORS_ORIGIN: TRUSTED_ORIGIN,
+      DATABASE_URL: ctx.appUrl,
+      JWT_SECRET: 'p0_smtp_isolation_jwt_secret_minimum_thirty_two_chars_001',
+      COOKIE_SECRET: 'p0_smtp_isolation_cookie_secret_minimum_thirty_two_chars_002',
+      VAULT_KEK: FIXED_VAULT_KEK,
+      COOKIE_SECURE: 'false',
+      STORAGE_DRIVER: 'local',
+      LOCAL_UPLOAD_DIR: '/tmp/subvault_p0_smtp_uploads',
+      AUTH_RATE_LIMIT_MAX: '500',
+      LOG_LEVEL: 'silent',
+      SYSTEM_SMTP_HOST: '127.0.0.1',
+      SYSTEM_SMTP_PORT: String(systemSmtpServer.port),
+      SYSTEM_SMTP_ENCRYPTION: 'none',
+      SYSTEM_SMTP_SENDER_NAME: 'SubVault System Mailer',
+      SYSTEM_SMTP_SENDER_EMAIL: 'no-reply@system.subvault.local',
+    });
+    const appNoPublicUrl = createApp({ env: envWithoutPublicAppUrl, dbRuntime: ctx.appRuntime });
+
+    const beforeTokens = await ctx.adminRuntime.pool.query<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt FROM password_reset_tokens WHERE user_id = $1`,
+      [userA.userId]
+    );
+    const beforeMsgCount = systemSmtpServer.messages.length;
+
+    const res = await request(appNoPublicUrl)
+      .post('/api/v1/auth/forgot-password')
+      .set('Origin', 'https://attacker-should-be-ignored.test')
+      .send({ email: userA.email });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.accepted).toBe(true);
+    expect(systemSmtpServer.messages.length).toBe(beforeMsgCount);
+
+    const afterTokens = await ctx.adminRuntime.pool.query<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt FROM password_reset_tokens WHERE user_id = $1`,
+      [userA.userId]
+    );
+    expect(Number(afterTokens.rows[0]?.cnt ?? '0')).toBe(Number(beforeTokens.rows[0]?.cnt ?? '0'));
+  });
 });
