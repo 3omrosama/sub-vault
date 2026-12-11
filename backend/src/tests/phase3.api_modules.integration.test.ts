@@ -44,6 +44,7 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
   const TRUSTED_ORIGIN = 'http://192.168.2.251:1721';
 
   let owner: SessionJar;
+  let editor: SessionJar;
   let member: SessionJar;
   let viewer: SessionJar;
   let outsider: SessionJar;
@@ -66,7 +67,7 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
   async function inviteAndAccept(
     inviter: SessionJar,
     invitee: SessionJar,
-    role: 'admin' | 'finance' | 'member' | 'viewer'
+    role: 'admin' | 'editor' | 'finance' | 'member' | 'viewer'
   ): Promise<void> {
     const inviteRes = await request(app)
       .post(`/api/v1/workspaces/${workspaceId}/invitations`)
@@ -106,6 +107,7 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
     app = createApp({ env, dbRuntime: ctx.appRuntime });
 
     owner = await registerUser('owner@subvault.local', 'CasaOS Owner');
+    editor = await registerUser('editor@subvault.local', 'Team Editor');
     member = await registerUser('member@subvault.local', 'Team Member');
     viewer = await registerUser('viewer@subvault.local', 'Read Only Viewer');
     outsider = await registerUser('outsider@other.local', 'Other Tenant');
@@ -125,6 +127,7 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
     expect(createCompany.status).toBe(201);
     workspaceId = createCompany.body.data.id;
 
+    await inviteAndAccept(owner, editor, 'editor');
     await inviteAndAccept(owner, member, 'member');
     await inviteAndAccept(owner, viewer, 'viewer');
 
@@ -554,6 +557,63 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
       .set('Cookie', cookieHeader(owner.cookies))
       .set('X-CSRF-Token', owner.cookies.sv_csrf!);
     expect(readNotif.status).toBe(200);
+
+    // Editor (Option A least-privilege baseline): operational writes allowed, privileged/delete/finance-write/SMTP denied (403, never 500)
+    const editorCreateSub = await request(app)
+      .post(`/api/v1/workspaces/${workspaceId}/subscriptions`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(editor.cookies))
+      .set('X-CSRF-Token', editor.cookies.sv_csrf!)
+      .send({
+        name: 'Editor Managed Monitor',
+        categoryId: 'cat_domains',
+        providerId: hetznerId,
+        price: 15,
+        currency: 'USD',
+        billingCycle: 'Monthly',
+        purchaseDate: todayStr,
+        startDate: todayStr,
+        nextRenewalDate: soonDate,
+        expirationDate: soonDate,
+      });
+    expect(editorCreateSub.status).toBe(201);
+    const editorSubId = editorCreateSub.body.data.subscription.id as string;
+
+    const editorDeleteSub = await request(app)
+      .delete(`/api/v1/workspaces/${workspaceId}/subscriptions/${editorSubId}`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(editor.cookies))
+      .set('X-CSRF-Token', editor.cookies.sv_csrf!);
+    expect(editorDeleteSub.status).toBe(403);
+
+    const editorManageCategory = await request(app)
+      .post(`/api/v1/workspaces/${workspaceId}/categories`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(editor.cookies))
+      .set('X-CSRF-Token', editor.cookies.sv_csrf!)
+      .send({ name: 'Blocked Cat', nameAr: 'محظور', color: '#EF4444', icon: 'Lock' });
+    expect(editorManageCategory.status).toBe(403);
+
+    const editorRecordPayment = await request(app)
+      .post(`/api/v1/workspaces/${workspaceId}/subscriptions/${editorSubId}/payments`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(editor.cookies))
+      .set('X-CSRF-Token', editor.cookies.sv_csrf!)
+      .send({ paidDate: todayStr, amount: 15 });
+    expect(editorRecordPayment.status).toBe(403);
+
+    const editorWorkspaceSettings = await request(app)
+      .patch(`/api/v1/workspaces/${workspaceId}/settings`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(editor.cookies))
+      .set('X-CSRF-Token', editor.cookies.sv_csrf!)
+      .send({ defaultCurrency: 'GBP' });
+    expect(editorWorkspaceSettings.status).toBe(403);
+
+    const editorSmtpRead = await request(app)
+      .get(`/api/v1/workspaces/${workspaceId}/smtp`)
+      .set('Cookie', cookieHeader(editor.cookies));
+    expect(editorSmtpRead.status).toBe(403);
 
     // Viewer cannot create subscriptions
     const viewerWrite = await request(app)

@@ -1155,6 +1155,48 @@ describe('P0 Security Fix 1 — System SMTP & Cross-Tenant Isolation Unit Verifi
       })
     ).resolves.toBeUndefined();
 
+    // Editor role denied when manage permission is required (clean 403, never throws TypeError)
+    const { db: dbEditorRole } = createFakeSelectDb([
+      [
+        {
+          workspaceId: wsId,
+          workspaceType: 'company',
+          workspaceArchivedAt: null,
+          workspaceOrganizationId: orgA,
+          role: 'editor',
+          userIsActive: true,
+          userSuspendedAt: null,
+          userOrganizationId: orgA,
+          userPlatformRole: 'user',
+        },
+      ],
+    ]);
+    await expect(
+      assertAuthorizedWorkspaceSmtpAccess(dbEditorRole, wsId, userId, {
+        requireManagePermission: true,
+      })
+    ).rejects.toMatchObject({ statusCode: 403 });
+
+    // Unrecognized DB role fails closed cleanly with 403 without throwing TypeError
+    const { db: dbUnknownRole } = createFakeSelectDb([
+      [
+        {
+          workspaceId: wsId,
+          workspaceType: 'company',
+          workspaceArchivedAt: null,
+          workspaceOrganizationId: orgA,
+          role: 'unknown_future_role',
+          userIsActive: true,
+          userSuspendedAt: null,
+          userOrganizationId: orgA,
+          userPlatformRole: 'user',
+        },
+      ],
+    ]);
+    await expect(
+      assertAuthorizedWorkspaceSmtpAccess(dbUnknownRole, wsId, userId)
+    ).rejects.toMatchObject({ statusCode: 403 });
+
     // Authorized active member + active organization -> ALLOWED
     const { db: dbValid } = createFakeSelectDb([
       [
@@ -1177,5 +1219,64 @@ describe('P0 Security Fix 1 — System SMTP & Cross-Tenant Isolation Unit Verifi
         requireManagePermission: true,
       })
     ).resolves.toBeUndefined();
+  });
+
+  it('rejects upsertWorkspaceSmtpSettings when both clearPassword=true and a non-empty password are supplied (safe 400)', async () => {
+    const wsId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const orgA = '11111111-1111-4111-8111-111111111111';
+    const sensitivePassword = 'CONFLICT-SECRET-NEVER-ECHO-2026';
+
+    const env = makeEnv();
+    const { db } = createFakeSelectDb([
+      [
+        {
+          workspaceId: wsId,
+          workspaceType: 'company',
+          workspaceArchivedAt: null,
+          workspaceOrganizationId: orgA,
+          role: 'owner',
+          userIsActive: true,
+          userSuspendedAt: null,
+          userOrganizationId: orgA,
+          userPlatformRole: 'user',
+        },
+      ],
+      [{ id: orgA, status: 'active', suspendedAt: null }],
+    ]);
+
+    const transactionSpy = vi.fn();
+    (db as unknown as { transaction: unknown }).transaction = transactionSpy;
+
+    let caughtErr: unknown;
+    try {
+      await upsertWorkspaceSmtpSettings(
+        db,
+        env,
+        wsId,
+        userId,
+        {
+          isEnabled: true,
+          host: 'smtp.company-a.test',
+          port: 587,
+          encryption: 'starttls',
+          username: 'alerts@company-a.test',
+          password: sensitivePassword,
+          clearPassword: true,
+          senderName: 'Company A Alerts',
+          senderEmail: 'alerts@company-a.test',
+        },
+        { ipAddress: '127.0.0.1', userAgent: 'vitest', requestId: 'req_clear_conflict' }
+      );
+    } catch (err) {
+      caughtErr = err;
+    }
+
+    expect(caughtErr).toMatchObject({
+      statusCode: 400,
+      code: 'SMTP_PASSWORD_CLEAR_CONFLICT',
+    });
+    expect(String((caughtErr as Error).message)).not.toContain(sensitivePassword);
+    expect(transactionSpy).not.toHaveBeenCalled();
   });
 });

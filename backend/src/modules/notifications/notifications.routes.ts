@@ -26,22 +26,32 @@ const createChannelSchema = z.object({
   routingConfig: z.record(z.string(), z.unknown()).optional(),
 });
 
-const smtpSettingsSchema = z.object({
-  isEnabled: z.boolean().default(true),
-  host: z
-    .string()
-    .trim()
-    .min(1, 'SMTP Host is required')
-    .max(255)
-    .refine((v) => !/[\s\r\n]/.test(v), 'SMTP Host must not contain whitespace'),
-  port: z.coerce.number().int().min(1).max(65535),
-  encryption: z.enum(['none', 'ssl_tls', 'starttls']),
-  username: z.string().trim().max(255).optional().default(''),
-  password: z.string().max(512).optional(),
-  clearPassword: z.boolean().optional(),
-  senderName: z.string().trim().min(1, 'Sender Name is required').max(120),
-  senderEmail: z.string().trim().email('Sender Email must be a valid email address').max(255),
-});
+const smtpSettingsSchema = z
+  .object({
+    isEnabled: z.boolean().default(true),
+    host: z
+      .string()
+      .trim()
+      .min(1, 'SMTP Host is required')
+      .max(255)
+      .refine((v) => !/[\s\r\n]/.test(v), 'SMTP Host must not contain whitespace'),
+    port: z.coerce.number().int().min(1).max(65535),
+    encryption: z.enum(['none', 'ssl_tls', 'starttls']),
+    username: z.string().trim().max(255).optional().default(''),
+    password: z.string().max(512).optional(),
+    clearPassword: z.boolean().optional(),
+    senderName: z.string().trim().min(1, 'Sender Name is required').max(120),
+    senderEmail: z.string().trim().email('Sender Email must be a valid email address').max(255),
+  })
+  .superRefine((data, ctx) => {
+    if (data.clearPassword && typeof data.password === 'string' && data.password.trim().length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['clearPassword'],
+        message: 'Cannot set clearPassword=true while providing a non-empty SMTP password.',
+      });
+    }
+  });
 
 const testSmtpSchema = z.object({
   mode: z.enum(['verify', 'send_test']),

@@ -11,7 +11,7 @@ import {
   workspaceNotificationChannels,
   workspaces,
 } from '../../db/schema/index.js';
-import { hasPermission, type WorkspaceRole } from '../../rbac/permissions.js';
+import { hasPermission, isWorkspaceRole } from '../../rbac/permissions.js';
 import { writeAuditLog, type RequestMeta } from '../../shared/audit.js';
 import { AppError, badRequest, forbidden } from '../../shared/errors.js';
 import {
@@ -133,9 +133,13 @@ export async function assertAuthorizedWorkspaceSmtpAccess(
     });
   }
 
+  if (!isWorkspaceRole(record.role)) {
+    throw forbidden('Unrecognized workspace role.');
+  }
+
   if (
     options.requireManagePermission &&
-    !hasPermission(record.role as WorkspaceRole, 'workspace:manage_settings')
+    !hasPermission(record.role, 'workspace:manage_settings')
   ) {
     throw forbidden('Missing required workspace permission: workspace:manage_settings');
   }
@@ -405,12 +409,19 @@ export async function upsertWorkspaceSmtpSettings(
     requireManagePermission: true,
   });
 
+  const rawPassword = input.password?.trim() ?? '';
+  if (input.clearPassword && rawPassword.length > 0) {
+    throw badRequest(
+      'SMTP_PASSWORD_CLEAR_CONFLICT',
+      'Cannot set clearPassword=true while providing a non-empty SMTP password.'
+    );
+  }
+
   return withWorkspaceTx(db, workspaceId, async (tx) => {
     const existingChannel = await findWorkspaceEmailChannelTx(tx, workspaceId);
     let configSecretId = existingChannel?.configSecretId ?? null;
     const now = new Date();
 
-    const rawPassword = input.password?.trim() ?? '';
     const nextHost = input.host.trim();
     const nextUsername = input.username?.trim() ?? '';
     const usernameHint = nextUsername.slice(0, 120) || null;

@@ -1029,4 +1029,62 @@ describe('P0 Security Fix 1 — Cross-Tenant SMTP Isolation (CRIT-01)', () => {
     expect(resolvedAfterClear).not.toBeNull();
     expect(resolvedAfterClear!.config.password).toBeUndefined();
   });
+
+  it('rejects PUT /smtp when both clearPassword=true and a non-empty password are provided (safe 400)', async () => {
+    const existingSecret = 'EXISTING-SECRET-BEFORE-CONFLICT-2026';
+    const conflictingPassword = 'CONFLICTING-NEW-PASSWORD-MUST-NOT-LEAK';
+
+    const saveFirst = await request(appWithSystemSmtp)
+      .put(`/api/v1/workspaces/${wsAId}/smtp`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(userA.cookies))
+      .set('X-CSRF-Token', userA.cookies.sv_csrf!)
+      .send({
+        host: '127.0.0.1',
+        port: companyASmtp.port,
+        encryption: 'none',
+        username: 'conflict-user@company-a.test',
+        password: existingSecret,
+        senderName: 'Company A Conflict Test',
+        senderEmail: 'alerts@company-a.test',
+        isEnabled: true,
+      });
+    expect(saveFirst.status).toBe(200);
+    expect(saveFirst.body.data.hasPassword).toBe(true);
+
+    const beforeRow = await ctx.adminRuntime.pool.query<{ config_secret_id: string | null }>(
+      `SELECT config_secret_id FROM workspace_notification_channels WHERE workspace_id = $1 AND channel_type = 'email'`,
+      [wsAId]
+    );
+    const beforeSecretId = beforeRow.rows[0]?.config_secret_id;
+    expect(beforeSecretId).toBeTruthy();
+
+    const conflictRes = await request(appWithSystemSmtp)
+      .put(`/api/v1/workspaces/${wsAId}/smtp`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(userA.cookies))
+      .set('X-CSRF-Token', userA.cookies.sv_csrf!)
+      .send({
+        host: '127.0.0.1',
+        port: companyASmtp.port,
+        encryption: 'none',
+        username: 'conflict-user@company-a.test',
+        password: conflictingPassword,
+        clearPassword: true,
+        senderName: 'Company A Conflict Test',
+        senderEmail: 'alerts@company-a.test',
+        isEnabled: true,
+      });
+
+    expect(conflictRes.status).toBe(400);
+    expect(JSON.stringify(conflictRes.body)).not.toContain(conflictingPassword);
+    expect(JSON.stringify(conflictRes.body)).not.toContain(existingSecret);
+
+    // Existing secret reference remains unchanged
+    const afterRow = await ctx.adminRuntime.pool.query<{ config_secret_id: string | null }>(
+      `SELECT config_secret_id FROM workspace_notification_channels WHERE workspace_id = $1 AND channel_type = 'email'`,
+      [wsAId]
+    );
+    expect(afterRow.rows[0]?.config_secret_id).toBe(beforeSecretId);
+  });
 });

@@ -35,13 +35,14 @@ function cookieHeader(jar: Record<string, string>): string {
     .join('; ');
 }
 
-describe('Phase 2 — Workspaces, Invitations & Reconciled 5-Role RBAC Matrix Integration Tests', () => {
+describe('Phase 2 — Workspaces, Invitations & Reconciled 6-Role RBAC Matrix Integration Tests', () => {
   let ctx: TestDbContext;
   let app: ReturnType<typeof createApp>;
   const TRUSTED_ORIGIN = 'https://subvault.example.com';
 
   let owner: UserSessionJar;
   let admin: UserSessionJar;
+  let editor: UserSessionJar;
   let finance: UserSessionJar;
   let member: UserSessionJar;
   let viewer: UserSessionJar;
@@ -64,7 +65,7 @@ describe('Phase 2 — Workspaces, Invitations & Reconciled 5-Role RBAC Matrix In
   async function inviteAndAccept(
     inviter: UserSessionJar,
     invitee: UserSessionJar,
-    role: 'admin' | 'finance' | 'member' | 'viewer'
+    role: 'admin' | 'editor' | 'finance' | 'member' | 'viewer'
   ): Promise<void> {
     const inviteRes = await request(app)
       .post(`/api/v1/workspaces/${companyWsId}/invitations`)
@@ -118,6 +119,7 @@ describe('Phase 2 — Workspaces, Invitations & Reconciled 5-Role RBAC Matrix In
 
     owner = await registerHelper('owner@acme.test', 'Acme Owner');
     admin = await registerHelper('admin@acme.test', 'Acme Admin');
+    editor = await registerHelper('editor@acme.test', 'Acme Editor');
     finance = await registerHelper('finance@acme.test', 'Acme Finance');
     member = await registerHelper('member@acme.test', 'Acme Member');
     viewer = await registerHelper('viewer@acme.test', 'Acme Viewer');
@@ -136,8 +138,9 @@ describe('Phase 2 — Workspaces, Invitations & Reconciled 5-Role RBAC Matrix In
     expect(createWs.body.data.role).toBe('owner');
     companyWsId = createWs.body.data.id;
 
-    // Invite all 4 additional roles into Company workspace
+    // Invite all 5 additional roles into Company workspace
     await inviteAndAccept(owner, admin, 'admin');
+    await inviteAndAccept(admin, editor, 'editor');
     await inviteAndAccept(admin, finance, 'finance');
     await inviteAndAccept(admin, member, 'member');
     await inviteAndAccept(admin, viewer, 'viewer');
@@ -183,9 +186,32 @@ describe('Phase 2 — Workspaces, Invitations & Reconciled 5-Role RBAC Matrix In
     expect(outsiderGet.status).toBe(403);
   });
 
-  it('enforces the reconciled 5-role RBAC matrix across workspace, member, and audit endpoints', async () => {
-    // 1. workspace:read (GET /:wid & GET /:wid/members) -> allowed for ALL 5 roles
-    for (const actor of [owner, admin, finance, member, viewer]) {
+  it('enforces the reconciled 6-role RBAC matrix across auth, workspace, member, and audit endpoints', async () => {
+    // 0. Editor user can log in, fetch /auth/me, and list /workspaces without crashing
+    const editorLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .set('Origin', TRUSTED_ORIGIN)
+      .send({ email: editor.email, password: 'StrongPassword#2026' });
+    expect(editorLogin.status).toBe(200);
+    const editorWsEntry = (
+      editorLogin.body.data.workspaces as Array<{ id: string; role: string; permissions: string[] }>
+    ).find((w) => w.id === companyWsId);
+    expect(editorWsEntry?.role).toBe('editor');
+    expect(editorWsEntry?.permissions).toHaveLength(8);
+    expect(editorWsEntry?.permissions).not.toContain('workspace:manage_settings');
+
+    const editorMe = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Cookie', cookieHeader(editor.cookies));
+    expect(editorMe.status).toBe(200);
+
+    const editorWorkspaces = await request(app)
+      .get('/api/v1/workspaces')
+      .set('Cookie', cookieHeader(editor.cookies));
+    expect(editorWorkspaces.status).toBe(200);
+
+    // 1. workspace:read (GET /:wid & GET /:wid/members) -> allowed for ALL 6 roles
+    for (const actor of [owner, admin, editor, finance, member, viewer]) {
       const wsRes = await request(app)
         .get(`/api/v1/workspaces/${companyWsId}`)
         .set('Cookie', cookieHeader(actor.cookies));
@@ -195,10 +221,10 @@ describe('Phase 2 — Workspaces, Invitations & Reconciled 5-Role RBAC Matrix In
         .get(`/api/v1/workspaces/${companyWsId}/members`)
         .set('Cookie', cookieHeader(actor.cookies));
       expect(memRes.status).toBe(200);
-      expect(memRes.body.data).toHaveLength(5);
+      expect(memRes.body.data).toHaveLength(6);
     }
 
-    // 2. workspace:manage_settings (PATCH /:wid) -> owner & admin ONLY; finance/member/viewer -> 403
+    // 2. workspace:manage_settings (PATCH /:wid) -> owner & admin ONLY; editor/finance/member/viewer -> 403
     for (const allowed of [owner, admin]) {
       const res = await request(app)
         .patch(`/api/v1/workspaces/${companyWsId}`)
@@ -208,7 +234,7 @@ describe('Phase 2 — Workspaces, Invitations & Reconciled 5-Role RBAC Matrix In
         .send({ name: `Acme Cloud Ops (${allowed.email.split('@')[0]})` });
       expect(res.status).toBe(200);
     }
-    for (const denied of [finance, member, viewer]) {
+    for (const denied of [editor, finance, member, viewer]) {
       const res = await request(app)
         .patch(`/api/v1/workspaces/${companyWsId}`)
         .set('Origin', TRUSTED_ORIGIN)
@@ -218,8 +244,8 @@ describe('Phase 2 — Workspaces, Invitations & Reconciled 5-Role RBAC Matrix In
       expect(res.status).toBe(403);
     }
 
-    // 3. workspace:manage_members (POST /:wid/invitations) -> finance/member/viewer denied; admin cannot invite admin
-    for (const denied of [finance, member, viewer]) {
+    // 3. workspace:manage_members (POST /:wid/invitations) -> editor/finance/member/viewer denied; admin cannot invite admin
+    for (const denied of [editor, finance, member, viewer]) {
       const res = await request(app)
         .post(`/api/v1/workspaces/${companyWsId}/invitations`)
         .set('Origin', TRUSTED_ORIGIN)
@@ -237,7 +263,7 @@ describe('Phase 2 — Workspaces, Invitations & Reconciled 5-Role RBAC Matrix In
     expect(adminInviteAdmin.status).toBe(403);
 
     // 4. audit:read (GET /:wid/audit-logs) -> owner/admin see all (including redacted secret audits);
-    //    finance sees non-secret audits only; member & viewer denied (403)
+    //    finance sees non-secret audits only; editor, member & viewer denied (403)
     const ownerAudits = await request(app)
       .get(`/api/v1/workspaces/${companyWsId}/audit-logs`)
       .set('Cookie', cookieHeader(owner.cookies));
@@ -258,7 +284,7 @@ describe('Phase 2 — Workspaces, Invitations & Reconciled 5-Role RBAC Matrix In
       )
     ).toBe(false);
 
-    for (const denied of [member, viewer]) {
+    for (const denied of [editor, member, viewer]) {
       const res = await request(app)
         .get(`/api/v1/workspaces/${companyWsId}/audit-logs`)
         .set('Cookie', cookieHeader(denied.cookies));
@@ -284,7 +310,25 @@ describe('Phase 2 — Workspaces, Invitations & Reconciled 5-Role RBAC Matrix In
       .send({ role: 'admin' });
     expect(adminPromoteAdmin.status).toBe(403);
 
-    // Admin CAN change viewer -> member
+    // Admin CAN change viewer -> editor -> member, but cannot promote editor -> admin
+    const adminUpdateViewerToEditor = await request(app)
+      .patch(`/api/v1/workspaces/${companyWsId}/members/${viewer.userId}`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(admin.cookies))
+      .set('X-CSRF-Token', admin.cookies.sv_csrf!)
+      .send({ role: 'editor' });
+    expect(adminUpdateViewerToEditor.status).toBe(200);
+    expect(adminUpdateViewerToEditor.body.data.role).toBe('editor');
+    expect(adminUpdateViewerToEditor.body.data.permissions).toHaveLength(8);
+
+    const adminPromoteEditorToAdmin = await request(app)
+      .patch(`/api/v1/workspaces/${companyWsId}/members/${editor.userId}`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(admin.cookies))
+      .set('X-CSRF-Token', admin.cookies.sv_csrf!)
+      .send({ role: 'admin' });
+    expect(adminPromoteEditorToAdmin.status).toBe(403);
+
     const adminUpdateViewer = await request(app)
       .patch(`/api/v1/workspaces/${companyWsId}/members/${viewer.userId}`)
       .set('Origin', TRUSTED_ORIGIN)

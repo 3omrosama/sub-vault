@@ -1,4 +1,35 @@
-export type WorkspaceRole = 'owner' | 'admin' | 'finance' | 'member' | 'viewer';
+import type { workspaceRoleEnum } from '../db/schema/enums.js';
+
+export const WORKSPACE_ROLES = [
+  'owner',
+  'admin',
+  'editor',
+  'finance',
+  'member',
+  'viewer',
+] as const;
+
+export const INVITABLE_WORKSPACE_ROLES = [
+  'admin',
+  'editor',
+  'finance',
+  'member',
+  'viewer',
+] as const;
+
+export type WorkspaceRole = (typeof WORKSPACE_ROLES)[number];
+
+type SchemaWorkspaceRole = (typeof workspaceRoleEnum.enumValues)[number];
+type WorkspaceRoleEnumSyncCheck =
+  Exclude<WorkspaceRole, SchemaWorkspaceRole> extends never
+    ? Exclude<SchemaWorkspaceRole, WorkspaceRole> extends never
+      ? true
+      : never
+    : never;
+
+// Compile-time guard: fails `tsc` if PostgreSQL `workspace_role` enum and RBAC `WORKSPACE_ROLES` diverge.
+const _WORKSPACE_ROLE_ENUM_IN_SYNC: WorkspaceRoleEnumSyncCheck = true;
+void _WORKSPACE_ROLE_ENUM_IN_SYNC;
 
 export type Permission =
   | 'workspace:read'
@@ -49,9 +80,24 @@ const ALL_PERMISSIONS: readonly Permission[] = [
   'audit:read',
 ];
 
+const OPERATIONAL_EDITOR_PERMISSIONS: readonly Permission[] = [
+  'workspace:read',
+  'subscriptions:read',
+  'subscriptions:write',
+  'assets:read',
+  'assets:write',
+  'catalog:read',
+  'providers:write',
+  'finance:read',
+];
+
 /**
  * Authoritative Single-Source-of-Truth RBAC Role-Permission Matrix.
  * Must stay 1:1 aligned with every API endpoint guard across all phases.
+ *
+ * Initial least-privilege baseline (Option A): `editor` receives the same 8
+ * operational read/write permissions as `member`, with no admin, settings/SMTP,
+ * member-management, financial-ledger, secrets-vault, audit, or delete privileges.
  */
 export const ROLE_PERMISSIONS: Record<WorkspaceRole, readonly Permission[]> = {
   owner: ALL_PERMISSIONS,
@@ -77,6 +123,7 @@ export const ROLE_PERMISSIONS: Record<WorkspaceRole, readonly Permission[]> = {
     'secrets:reveal',
     'audit:read',
   ],
+  editor: OPERATIONAL_EDITOR_PERMISSIONS,
   finance: [
     'workspace:read',
     'subscriptions:read',
@@ -87,16 +134,7 @@ export const ROLE_PERMISSIONS: Record<WorkspaceRole, readonly Permission[]> = {
     'finance:write',
     'audit:read',
   ],
-  member: [
-    'workspace:read',
-    'subscriptions:read',
-    'subscriptions:write',
-    'assets:read',
-    'assets:write',
-    'catalog:read',
-    'providers:write',
-    'finance:read',
-  ],
+  member: OPERATIONAL_EDITOR_PERMISSIONS,
   viewer: [
     'workspace:read',
     'subscriptions:read',
@@ -106,31 +144,59 @@ export const ROLE_PERMISSIONS: Record<WorkspaceRole, readonly Permission[]> = {
   ],
 };
 
-const ROLE_PERMISSION_SETS: Record<WorkspaceRole, ReadonlySet<Permission>> = {
-  owner: new Set(ROLE_PERMISSIONS.owner),
-  admin: new Set(ROLE_PERMISSIONS.admin),
-  finance: new Set(ROLE_PERMISSIONS.finance),
-  member: new Set(ROLE_PERMISSIONS.member),
-  viewer: new Set(ROLE_PERMISSIONS.viewer),
-};
+const WORKSPACE_ROLE_SET: ReadonlySet<string> = new Set(WORKSPACE_ROLES);
 
-export function hasPermission(role: WorkspaceRole, permission: Permission): boolean {
-  return ROLE_PERMISSION_SETS[role].has(permission);
+const ROLE_PERMISSION_SETS: ReadonlyMap<WorkspaceRole, ReadonlySet<Permission>> = new Map(
+  WORKSPACE_ROLES.map((role) => [role, new Set(ROLE_PERMISSIONS[role])])
+);
+
+export function isWorkspaceRole(role: unknown): role is WorkspaceRole {
+  return typeof role === 'string' && WORKSPACE_ROLE_SET.has(role);
 }
 
-export function getRolePermissions(role: WorkspaceRole): Permission[] {
+/**
+ * Fail-closed permission check. Unknown, nullish, or non-role values safely return `false`
+ * without throwing at runtime.
+ */
+export function hasPermission(
+  role: WorkspaceRole | string | null | undefined,
+  permission: Permission
+): boolean {
+  if (!isWorkspaceRole(role)) {
+    return false;
+  }
+  return ROLE_PERMISSION_SETS.get(role)?.has(permission) ?? false;
+}
+
+/**
+ * Fail-closed permission list lookup. Unknown or nullish roles safely return `[]`
+ * without throwing at runtime.
+ */
+export function getRolePermissions(
+  role: WorkspaceRole | string | null | undefined
+): Permission[] {
+  if (!isWorkspaceRole(role)) {
+    return [];
+  }
   return [...ROLE_PERMISSIONS[role]];
 }
 
 /**
  * Governance rules for member role changes and removals:
  * - Only `owner` can modify an existing `owner`/`admin`, promote to `admin`/`owner`, or transfer ownership.
- * - `admin` can invite, modify, or remove `finance`, `member`, and `viewer`.
+ * - `admin` can invite, modify, or remove `editor`, `finance`, `member`, and `viewer`.
+ * - Unknown role values fail closed and require owner privilege.
  */
 export function requiresOwnerPrivilegeForMemberAction(
-  currentTargetRole: WorkspaceRole,
-  newTargetRole?: WorkspaceRole
+  currentTargetRole: WorkspaceRole | string,
+  newTargetRole?: WorkspaceRole | string
 ): boolean {
+  if (!isWorkspaceRole(currentTargetRole)) {
+    return true;
+  }
+  if (newTargetRole !== undefined && !isWorkspaceRole(newTargetRole)) {
+    return true;
+  }
   if (currentTargetRole === 'owner' || currentTargetRole === 'admin') {
     return true;
   }

@@ -1,0 +1,26 @@
+SubVault — Staging Review Package Manifest (P0 SMTP Remediation + Editor RBAC + SMTP Conflict Fix)
+Archive: subvault-staging-smtp-and-editor-rbac-review.zip
+Total files: 18 (15 Modified, 3 New)
+
+STATUS    SIZE(B)  SHA256                                                            PATH
+--------  -------  ----------------------------------------------------------------  ------------------------------------------------------------
+Modified    12810  6a74774d99e112b2b78f3ee05d436b721d0903fd8b70c3d8a3c7e6b6ed726dab  backend/src/config/env.ts
+Modified     1777  f72522dedc8fdaf213cfd357a3e4a78947381e0d399fdf8bb6e3c07b6873fe2a  backend/.env.example
+Modified    25538  5c499d3d882eac24a5523c61c5e13a1741deecbfd5c8290f47a80c24694c5a38  backend/src/modules/notifications/smtp.service.ts
+Modified    11526  c29786834edbd20432216fbed5262e8079166569781f28f5e19a1c04a83defe1  backend/src/modules/notifications/notifications.service.ts
+Modified     7126  f5b98e0684f9ff94f22057be2afb70b539ef80e851d6bfcffaee623f402e0d9d  backend/src/modules/notifications/notifications.routes.ts
+Modified    42595  edbbedddd6b7e6d5026fcbde57732266d0aeb72a787f3c1d1eb0fffa30a28c85  backend/src/modules/auth/auth.service.ts
+Modified    11344  951cc55bb5e9b7fd84287f43a134229c6e183697f342c1ba2ed6ce841e37c9df  backend/src/modules/auth/auth.routes.ts
+Modified    10095  eae517a96280025f61326dbf95b26e77abe13c8c4c487f737e759aafb6ca68c4  scripts/validate-pg16.sh
+Modified    31857  d09d41c5145a5460efe59c11ef0a99f1a7af4d8036dfd4a6a26853c2bd21356b  backend/src/tests/phase4.profile_smtp_reset.integration.test.ts
+New         43598  07924e31141e0a323ec1287bd9aa0fd9d9b9b35afd385c3d52b87ff289706fca  backend/src/tests/p0.smtp_isolation.unit.test.ts
+New         42585  268e2200a8932b0eb1d07437dd9ec1c7cad5b8982c7fcfab12026e59f27b6838  backend/src/tests/p0.smtp_isolation.integration.test.ts
+Modified     5470  ae80d073b9ed299c2c4bc8d8de28a9ac265ecd464df9aeb1641bcd09106aad2f  backend/src/rbac/permissions.ts
+Modified     7892  e8544a414e0d055718781eab7b3b460aba15339536b49054f4c3f42c50aabded  backend/src/modules/workspaces/workspaces.routes.ts
+Modified     6819  34c5739e3099d5cfb801b3566a842a353affd6a15de998680bbbb49731ecb81d  backend/src/middleware/auth.ts
+Modified     6309  55d96906637aea1931e85cd3fcf0112ce2a2c8d90d8adf3ef81ab0c4f5f562bb  src/types/subvault.ts
+Modified    15913  9b6cf58165d3b77c093cec1ad28cd667c3ff0339f08c301536d72c9c23e0bfa7  backend/src/tests/phase2.workspaces_rbac.integration.test.ts
+Modified    29759  e7b55bf1b7fc9b33db15b57bd9a54338a7c39b70e400ddb05d05cfca48acf40c  backend/src/tests/phase3.api_modules.integration.test.ts
+New          8538  037900a1d214ad02d25cf1324a70326c579459956fc8064af6483f6bf3ad001a  backend/src/tests/rbac.permissions.unit.test.ts
+
+Archive SHA256: d538408bcd5e082e5ea2262f8401cf8cf0ed4805dbb1d52e1c21195160f09011

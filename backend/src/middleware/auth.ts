@@ -7,6 +7,7 @@ import { sessions, users, workspaceMembers, workspaces } from '../db/schema/inde
 import {
   getRolePermissions,
   hasPermission,
+  isWorkspaceRole,
   type Permission,
   type WorkspaceRole,
 } from '../rbac/permissions.js';
@@ -191,7 +192,12 @@ export function createRequirePermission(
         return;
       }
 
-      const role = membership.role as WorkspaceRole;
+      if (!isWorkspaceRole(membership.role)) {
+        next(forbidden('Unrecognized workspace role.'));
+        return;
+      }
+
+      const role = membership.role;
       if (!hasPermission(role, permission)) {
         next(forbidden(`Missing required workspace permission: ${permission}`));
         return;

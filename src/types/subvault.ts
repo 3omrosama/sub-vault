@@ -227,7 +227,7 @@ export const BILLING_CYCLES: BillingCycle[] = [
 
 export const REMINDER_DAY_OPTIONS = [30, 14, 7, 3, 1] as const;
 
-export type WorkspaceRole = 'owner' | 'admin' | 'finance' | 'member' | 'viewer';
+export type WorkspaceRole = 'owner' | 'admin' | 'editor' | 'finance' | 'member' | 'viewer';
 
 export interface AuthUser {
   id: string;

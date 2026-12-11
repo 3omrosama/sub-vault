@@ -1,0 +1,278 @@
+--- a/backend/src/modules/notifications/smtp.service.ts
++++ b/backend/src/modules/notifications/smtp.service.ts
+@@ -11,7 +11,7 @@
+   workspaceNotificationChannels,
+   workspaces,
+ } from '../../db/schema/index.js';
+-import { hasPermission, type WorkspaceRole } from '../../rbac/permissions.js';
++import { hasPermission, isWorkspaceRole } from '../../rbac/permissions.js';
+ import { writeAuditLog, type RequestMeta } from '../../shared/audit.js';
+ import { AppError, badRequest, forbidden } from '../../shared/errors.js';
+ import {
+@@ -133,9 +133,13 @@
+     });
+   }
+ 
++  if (!isWorkspaceRole(record.role)) {
++    throw forbidden('Unrecognized workspace role.');
++  }
++
+   if (
+     options.requireManagePermission &&
+-    !hasPermission(record.role as WorkspaceRole, 'workspace:manage_settings')
++    !hasPermission(record.role, 'workspace:manage_settings')
+   ) {
+     throw forbidden('Missing required workspace permission: workspace:manage_settings');
+   }
+@@ -405,12 +409,19 @@
+     requireManagePermission: true,
+   });
+ 
++  const rawPassword = input.password?.trim() ?? '';
++  if (input.clearPassword && rawPassword.length > 0) {
++    throw badRequest(
++      'SMTP_PASSWORD_CLEAR_CONFLICT',
++      'Cannot set clearPassword=true while providing a non-empty SMTP password.'
++    );
++  }
++
+   return withWorkspaceTx(db, workspaceId, async (tx) => {
+     const existingChannel = await findWorkspaceEmailChannelTx(tx, workspaceId);
+     let configSecretId = existingChannel?.configSecretId ?? null;
+     const now = new Date();
+ 
+-    const rawPassword = input.password?.trim() ?? '';
+     const nextHost = input.host.trim();
+     const nextUsername = input.username?.trim() ?? '';
+     const usernameHint = nextUsername.slice(0, 120) || null;
+--- a/backend/src/modules/notifications/notifications.routes.ts
++++ b/backend/src/modules/notifications/notifications.routes.ts
+@@ -26,22 +26,32 @@
+   routingConfig: z.record(z.string(), z.unknown()).optional(),
+ });
+ 
+-const smtpSettingsSchema = z.object({
+-  isEnabled: z.boolean().default(true),
+-  host: z
+-    .string()
+-    .trim()
+-    .min(1, 'SMTP Host is required')
+-    .max(255)
+-    .refine((v) => !/[\s\r\n]/.test(v), 'SMTP Host must not contain whitespace'),
+-  port: z.coerce.number().int().min(1).max(65535),
+-  encryption: z.enum(['none', 'ssl_tls', 'starttls']),
+-  username: z.string().trim().max(255).optional().default(''),
+-  password: z.string().max(512).optional(),
+-  clearPassword: z.boolean().optional(),
+-  senderName: z.string().trim().min(1, 'Sender Name is required').max(120),
+-  senderEmail: z.string().trim().email('Sender Email must be a valid email address').max(255),
+-});
++const smtpSettingsSchema = z
++  .object({
++    isEnabled: z.boolean().default(true),
++    host: z
++      .string()
++      .trim()
++      .min(1, 'SMTP Host is required')
++      .max(255)
++      .refine((v) => !/[\s\r\n]/.test(v), 'SMTP Host must not contain whitespace'),
++    port: z.coerce.number().int().min(1).max(65535),
++    encryption: z.enum(['none', 'ssl_tls', 'starttls']),
++    username: z.string().trim().max(255).optional().default(''),
++    password: z.string().max(512).optional(),
++    clearPassword: z.boolean().optional(),
++    senderName: z.string().trim().min(1, 'Sender Name is required').max(120),
++    senderEmail: z.string().trim().email('Sender Email must be a valid email address').max(255),
++  })
++  .superRefine((data, ctx) => {
++    if (data.clearPassword && typeof data.password === 'string' && data.password.trim().length > 0) {
++      ctx.addIssue({
++        code: z.ZodIssueCode.custom,
++        path: ['clearPassword'],
++        message: 'Cannot set clearPassword=true while providing a non-empty SMTP password.',
++      });
++    }
++  });
+ 
+ const testSmtpSchema = z.object({
+   mode: z.enum(['verify', 'send_test']),
+--- a/backend/src/tests/p0.smtp_isolation.unit.test.ts
++++ b/backend/src/tests/p0.smtp_isolation.unit.test.ts
+@@ -1155,6 +1155,48 @@
+       })
+     ).resolves.toBeUndefined();
+ 
++    // Editor role denied when manage permission is required (clean 403, never throws TypeError)
++    const { db: dbEditorRole } = createFakeSelectDb([
++      [
++        {
++          workspaceId: wsId,
++          workspaceType: 'company',
++          workspaceArchivedAt: null,
++          workspaceOrganizationId: orgA,
++          role: 'editor',
++          userIsActive: true,
++          userSuspendedAt: null,
++          userOrganizationId: orgA,
++          userPlatformRole: 'user',
++        },
++      ],
++    ]);
++    await expect(
++      assertAuthorizedWorkspaceSmtpAccess(dbEditorRole, wsId, userId, {
++        requireManagePermission: true,
++      })
++    ).rejects.toMatchObject({ statusCode: 403 });
++
++    // Unrecognized DB role fails closed cleanly with 403 without throwing TypeError
++    const { db: dbUnknownRole } = createFakeSelectDb([
++      [
++        {
++          workspaceId: wsId,
++          workspaceType: 'company',
++          workspaceArchivedAt: null,
++          workspaceOrganizationId: orgA,
++          role: 'unknown_future_role',
++          userIsActive: true,
++          userSuspendedAt: null,
++          userOrganizationId: orgA,
++          userPlatformRole: 'user',
++        },
++      ],
++    ]);
++    await expect(
++      assertAuthorizedWorkspaceSmtpAccess(dbUnknownRole, wsId, userId)
++    ).rejects.toMatchObject({ statusCode: 403 });
++
+     // Authorized active member + active organization -> ALLOWED
+     const { db: dbValid } = createFakeSelectDb([
+       [
+@@ -1178,4 +1220,63 @@
+       })
+     ).resolves.toBeUndefined();
+   });
++
++  it('rejects upsertWorkspaceSmtpSettings when both clearPassword=true and a non-empty password are supplied (safe 400)', async () => {
++    const wsId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
++    const userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
++    const orgA = '11111111-1111-4111-8111-111111111111';
++    const sensitivePassword = 'CONFLICT-SECRET-NEVER-ECHO-2026';
++
++    const env = makeEnv();
++    const { db } = createFakeSelectDb([
++      [
++        {
++          workspaceId: wsId,
++          workspaceType: 'company',
++          workspaceArchivedAt: null,
++          workspaceOrganizationId: orgA,
++          role: 'owner',
++          userIsActive: true,
++          userSuspendedAt: null,
++          userOrganizationId: orgA,
++          userPlatformRole: 'user',
++        },
++      ],
++      [{ id: orgA, status: 'active', suspendedAt: null }],
++    ]);
++
++    const transactionSpy = vi.fn();
++    (db as unknown as { transaction: unknown }).transaction = transactionSpy;
++
++    let caughtErr: unknown;
++    try {
++      await upsertWorkspaceSmtpSettings(
++        db,
++        env,
++        wsId,
++        userId,
++        {
++          isEnabled: true,
++          host: 'smtp.company-a.test',
++          port: 587,
++          encryption: 'starttls',
++          username: 'alerts@company-a.test',
++          password: sensitivePassword,
++          clearPassword: true,
++          senderName: 'Company A Alerts',
++          senderEmail: 'alerts@company-a.test',
++        },
++        { ipAddress: '127.0.0.1', userAgent: 'vitest', requestId: 'req_clear_conflict' }
++      );
++    } catch (err) {
++      caughtErr = err;
++    }
++
++    expect(caughtErr).toMatchObject({
++      statusCode: 400,
++      code: 'SMTP_PASSWORD_CLEAR_CONFLICT',
++    });
++    expect(String((caughtErr as Error).message)).not.toContain(sensitivePassword);
++    expect(transactionSpy).not.toHaveBeenCalled();
++  });
+ });
+--- a/backend/src/tests/p0.smtp_isolation.integration.test.ts
++++ b/backend/src/tests/p0.smtp_isolation.integration.test.ts
+@@ -1029,4 +1029,62 @@
+     expect(resolvedAfterClear).not.toBeNull();
+     expect(resolvedAfterClear!.config.password).toBeUndefined();
+   });
++
++  it('rejects PUT /smtp when both clearPassword=true and a non-empty password are provided (safe 400)', async () => {
++    const existingSecret = 'EXISTING-SECRET-BEFORE-CONFLICT-2026';
++    const conflictingPassword = 'CONFLICTING-NEW-PASSWORD-MUST-NOT-LEAK';
++
++    const saveFirst = await request(appWithSystemSmtp)
++      .put(`/api/v1/workspaces/${wsAId}/smtp`)
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('Cookie', cookieHeader(userA.cookies))
++      .set('X-CSRF-Token', userA.cookies.sv_csrf!)
++      .send({
++        host: '127.0.0.1',
++        port: companyASmtp.port,
++        encryption: 'none',
++        username: 'conflict-user@company-a.test',
++        password: existingSecret,
++        senderName: 'Company A Conflict Test',
++        senderEmail: 'alerts@company-a.test',
++        isEnabled: true,
++      });
++    expect(saveFirst.status).toBe(200);
++    expect(saveFirst.body.data.hasPassword).toBe(true);
++
++    const beforeRow = await ctx.adminRuntime.pool.query<{ config_secret_id: string | null }>(
++      `SELECT config_secret_id FROM workspace_notification_channels WHERE workspace_id = $1 AND channel_type = 'email'`,
++      [wsAId]
++    );
++    const beforeSecretId = beforeRow.rows[0]?.config_secret_id;
++    expect(beforeSecretId).toBeTruthy();
++
++    const conflictRes = await request(appWithSystemSmtp)
++      .put(`/api/v1/workspaces/${wsAId}/smtp`)
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('Cookie', cookieHeader(userA.cookies))
++      .set('X-CSRF-Token', userA.cookies.sv_csrf!)
++      .send({
++        host: '127.0.0.1',
++        port: companyASmtp.port,
++        encryption: 'none',
++        username: 'conflict-user@company-a.test',
++        password: conflictingPassword,
++        clearPassword: true,
++        senderName: 'Company A Conflict Test',
++        senderEmail: 'alerts@company-a.test',
++        isEnabled: true,
++      });
++
++    expect(conflictRes.status).toBe(400);
++    expect(JSON.stringify(conflictRes.body)).not.toContain(conflictingPassword);
++    expect(JSON.stringify(conflictRes.body)).not.toContain(existingSecret);
++
++    // Existing secret reference remains unchanged
++    const afterRow = await ctx.adminRuntime.pool.query<{ config_secret_id: string | null }>(
++      `SELECT config_secret_id FROM workspace_notification_channels WHERE workspace_id = $1 AND channel_type = 'email'`,
++      [wsAId]
++    );
++    expect(afterRow.rows[0]?.config_secret_id).toBe(beforeSecretId);
++  });
+ });

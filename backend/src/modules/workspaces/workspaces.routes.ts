@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { AppEnv } from '../../config/env.js';
 import type { SubVaultDb } from '../../db/index.js';
 import { createRequireAuth, createRequirePermission } from '../../middleware/auth.js';
+import { INVITABLE_WORKSPACE_ROLES, WORKSPACE_ROLES } from '../../rbac/permissions.js';
 import { extractRequestMeta } from '../../shared/audit.js';
 import { badRequest } from '../../shared/errors.js';
 import { listUserWorkspaces } from '../auth/auth.service.js';
@@ -45,12 +46,12 @@ const updateWorkspaceSchema = z.object({
 
 const inviteSchema = z.object({
   email: z.string().email().max(255),
-  role: z.enum(['admin', 'finance', 'member', 'viewer']),
+  role: z.enum(INVITABLE_WORKSPACE_ROLES),
   expiresInDays: z.coerce.number().int().min(1).max(30).optional(),
 });
 
 const updateMemberRoleSchema = z.object({
-  role: z.enum(['owner', 'admin', 'finance', 'member', 'viewer']),
+  role: z.enum(WORKSPACE_ROLES),
 });
 
 const auditQuerySchema = z.object({
