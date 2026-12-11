@@ -29,6 +29,7 @@ import {
   SmtpSettingsDto,
   Subscription,
   SubVaultDatabase,
+  SystemSetupStatus,
   WorkspaceSummary,
 } from '../types/subvault';
 import { buildNotifications } from '../utils/calculations';
@@ -53,7 +54,20 @@ interface SubVaultContextValue {
   pendingSubFilter: SubscriptionFilterIntent | null;
   clearPendingSubFilter: () => void;
 
-  // Authentication & Workspaces
+  // Authentication, Setup & Workspaces
+  systemStatus: SystemSetupStatus | null;
+  refreshSystemStatus: () => Promise<SystemSetupStatus | null>;
+  completeInstallation: (input: {
+    email: string;
+    password: string;
+    fullName: string;
+    workspaceName?: string;
+    defaultCurrency?: CurrencyCode;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  acceptOnboardingInvitation: (
+    token: string,
+    input: { fullName: string; password: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
   authStatus: AuthStatus;
   authUser: AuthUser | null;
   workspaces: WorkspaceSummary[];
@@ -241,6 +255,7 @@ function mergeSettingsUpdates(base: AppSettings, updates: Partial<AppSettings>):
 
 export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [db, setDb] = useState<SubVaultDatabase>(() => createEmptyDatabase());
+  const [systemStatus, setSystemStatus] = useState<SystemSetupStatus | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatus>('loading');
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
@@ -294,10 +309,36 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return () => setUnauthorizedHandler(null);
   }, []);
 
-  // Bootstrap current authenticated session from PostgreSQL backend on mount
+  const refreshSystemStatus = useCallback(async (): Promise<SystemSetupStatus | null> => {
+    try {
+      const status = await subVaultRepository.getSetupStatus();
+      setSystemStatus(status);
+      return status;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  // Bootstrap setup status & current authenticated session from PostgreSQL backend on mount
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      let setupState: SystemSetupStatus | null = null;
+      try {
+        setupState = await subVaultRepository.getSetupStatus();
+        if (cancelled) return;
+        setSystemStatus(setupState);
+      } catch {
+        // Fallback: proceed to session check if setup status endpoint is temporarily unreachable
+      }
+
+      if (setupState && !setupState.installationCompleted) {
+        if (!cancelled) {
+          setAuthStatus('unauthenticated');
+        }
+        return;
+      }
+
       try {
         const session = await subVaultRepository.getMe();
         if (cancelled) return;
@@ -363,6 +404,79 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     },
     [hydrateWorkspaceState]
+  );
+
+  const completeInstallation = useCallback(
+    async (input: {
+      email: string;
+      password: string;
+      fullName: string;
+      workspaceName?: string;
+      defaultCurrency?: CurrencyCode;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      setAuthError(null);
+      setIsSyncing(true);
+      try {
+        const session = await subVaultRepository.completeInstallation({
+          ...input,
+          preferredLanguage: db.settings.language,
+          preferredTheme: db.settings.theme,
+        });
+        setSystemStatus({
+          installationCompleted: true,
+          publicRegistrationEnabled: false,
+        });
+        const targetWid = session.activeWorkspaceId || session.workspaces[0]?.id || null;
+        setAuthUser(session.user);
+        setWorkspaces(session.workspaces);
+        setActiveWorkspaceId(targetWid);
+        if (targetWid) {
+          await hydrateWorkspaceState(targetWid);
+        }
+        setAuthStatus('authenticated');
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Installation failed.';
+        setAuthError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [db.settings.language, db.settings.theme, hydrateWorkspaceState]
+  );
+
+  const acceptOnboardingInvitation = useCallback(
+    async (
+      token: string,
+      input: { fullName: string; password: string }
+    ): Promise<{ ok: boolean; error?: string }> => {
+      setAuthError(null);
+      setIsSyncing(true);
+      try {
+        const session = await subVaultRepository.acceptOnboardingInvitation(token, {
+          ...input,
+          preferredLanguage: db.settings.language,
+          preferredTheme: db.settings.theme,
+        });
+        const targetWid = session.activeWorkspaceId || session.workspaces[0]?.id || null;
+        setAuthUser(session.user);
+        setWorkspaces(session.workspaces);
+        setActiveWorkspaceId(targetWid);
+        if (targetWid) {
+          await hydrateWorkspaceState(targetWid);
+        }
+        setAuthStatus('authenticated');
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to accept invitation.';
+        setAuthError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [db.settings.language, db.settings.theme, hydrateWorkspaceState]
   );
 
   const register = useCallback(
@@ -1323,6 +1437,10 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     navigateToSubscriptionsWithFilter,
     pendingSubFilter,
     clearPendingSubFilter,
+    systemStatus,
+    refreshSystemStatus,
+    completeInstallation,
+    acceptOnboardingInvitation,
     authStatus,
     authUser,
     workspaces,

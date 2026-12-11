@@ -5,7 +5,12 @@ import { createApp } from '../app.js';
 import { loadEnv } from '../config/env.js';
 import { withWorkspaceTx } from '../db/index.js';
 import { categories } from '../db/schema/index.js';
-import { bootstrapTestDatabase, teardownTestDatabase, type TestDbContext } from './setup.js';
+import {
+  bootstrapTestDatabase,
+  enablePublicRegistrationForTest,
+  teardownTestDatabase,
+  type TestDbContext,
+} from './setup.js';
 
 function parseCookies(setCookieHeaders: string[] | string | undefined): Record<string, string> {
   const list = Array.isArray(setCookieHeaders)
@@ -37,6 +42,7 @@ describe('Phase 2 — Authentication, Sessions, Refresh Rotation & CSRF Integrat
 
   beforeAll(async () => {
     ctx = await bootstrapTestDatabase();
+    await enablePublicRegistrationForTest(ctx);
     const env = loadEnv({
       NODE_ENV: 'test',
       PORT: '4000',

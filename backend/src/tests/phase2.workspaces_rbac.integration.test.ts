@@ -4,7 +4,12 @@ import { createApp } from '../app.js';
 import { loadEnv } from '../config/env.js';
 import { withWorkspaceTx } from '../db/index.js';
 import { writeAuditLog } from '../shared/audit.js';
-import { bootstrapTestDatabase, teardownTestDatabase, type TestDbContext } from './setup.js';
+import {
+  bootstrapTestDatabase,
+  enablePublicRegistrationForTest,
+  teardownTestDatabase,
+  type TestDbContext,
+} from './setup.js';
 
 interface UserSessionJar {
   userId: string;
@@ -104,6 +109,7 @@ describe('Phase 2 — Workspaces, Invitations & Reconciled 6-Role RBAC Matrix In
 
   beforeAll(async () => {
     ctx = await bootstrapTestDatabase();
+    await enablePublicRegistrationForTest(ctx);
     const env = loadEnv({
       NODE_ENV: 'test',
       PORT: '4000',

@@ -6,7 +6,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { loadEnv } from '../config/env.js';
 import { decryptSecretPayload } from '../shared/vaultCrypto.js';
-import { bootstrapTestDatabase, teardownTestDatabase, type TestDbContext } from './setup.js';
+import {
+  bootstrapTestDatabase,
+  enablePublicRegistrationForTest,
+  teardownTestDatabase,
+  type TestDbContext,
+} from './setup.js';
 
 interface SessionJar {
   userId: string;
@@ -309,6 +314,7 @@ describe('Phase 4 Enhancement — MinIO Profile Avatars, Independent VAULT_KEK, 
     mockSmtp = await startLocalMockSmtpServer();
     mockSystemSmtp = await startLocalMockSmtpServer();
     ctx = await bootstrapTestDatabase();
+    await enablePublicRegistrationForTest(ctx);
 
     const env = loadEnv({
       NODE_ENV: 'production',

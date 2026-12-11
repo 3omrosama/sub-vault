@@ -9,6 +9,7 @@ import {
   emailChangeRequests,
   passwordResetTokens,
   sessions,
+  systemSettings,
   users,
   workspaceMembers,
   workspaces,
@@ -36,7 +37,7 @@ export interface RequestMeta {
   requestId: string;
 }
 
-const ARGON2_OPTIONS: argon2.Options = {
+export const ARGON2_OPTIONS: argon2.Options = {
   type: argon2.argon2id,
   memoryCost: 65536,
   timeCost: 3,
@@ -155,6 +156,50 @@ export async function registerUser(
   meta: RequestMeta
 ) {
   const normalizedEmail = input.email.trim().toLowerCase();
+
+  // Server-authoritative installation & public registration gate (disabled by default)
+  const [sysSettings] = await db
+    .select({
+      installationCompleted: systemSettings.installationCompleted,
+      publicRegistrationEnabled: systemSettings.publicRegistrationEnabled,
+    })
+    .from(systemSettings)
+    .where(eq(systemSettings.id, 1))
+    .limit(1);
+
+  if (!sysSettings || !sysSettings.installationCompleted) {
+    await writeGlobalAuditLog(db, {
+      actorUserId: null,
+      action: 'auth.register_blocked',
+      entityType: 'system_settings',
+      afterState: { email: normalizedEmail, reason: 'installation_required' },
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+    throw new AppError({
+      statusCode: 403,
+      code: 'INSTALLATION_REQUIRED',
+      message: 'Initial system installation must be completed before registering accounts.',
+    });
+  }
+
+  if (!sysSettings.publicRegistrationEnabled) {
+    await writeGlobalAuditLog(db, {
+      actorUserId: null,
+      action: 'auth.register_blocked',
+      entityType: 'system_settings',
+      afterState: { email: normalizedEmail, reason: 'public_registration_disabled' },
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+    throw new AppError({
+      statusCode: 403,
+      code: 'PUBLIC_REGISTRATION_DISABLED',
+      message: 'Public registration is disabled. Please ask an administrator for an invitation.',
+    });
+  }
 
   const existing = await db
     .select({ id: users.id })
@@ -285,7 +330,7 @@ export async function loginUser(
     .limit(1);
 
   const user = rows[0];
-  if (!user || !user.isActive) {
+  if (!user || !user.isActive || user.suspendedAt !== null) {
     await writeGlobalAuditLog(db, {
       actorUserId: user?.id ?? null,
       action: 'auth.login_failed',
@@ -1419,12 +1464,17 @@ export async function confirmPasswordReset(
   };
 }
 
-function sanitizeUser(user: typeof users.$inferSelect) {
+export function sanitizeUser(user: typeof users.$inferSelect) {
   return {
     id: user.id,
     email: user.email,
     fullName: user.fullName,
     avatarUrl: user.avatarUrl,
+    platformRole: (user.platformRole === 'super_admin' ? 'super_admin' : 'user') as
+      | 'super_admin'
+      | 'user',
+    isActive: user.isActive,
+    suspendedAt: user.suspendedAt,
     preferredLanguage: user.preferredLanguage as 'en' | 'ar',
     preferredTheme: user.preferredTheme as 'dark' | 'light',
     sidebarCollapsed: user.sidebarCollapsed,

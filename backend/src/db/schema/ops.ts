@@ -186,6 +186,7 @@ export const auditLogs = pgTable(
     organizationId: uuid('organization_id').references(() => organizations.id, {
       onDelete: 'set null',
     }),
+    auditScope: varchar('audit_scope', { length: 24 }).notNull().default('global'),
     actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
     action: varchar('action', { length: 80 }).notNull(),
     entityType: varchar('entity_type', { length: 50 }).notNull(),

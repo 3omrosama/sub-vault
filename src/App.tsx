@@ -13,6 +13,8 @@ import {
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import { Sidebar } from './components/layout/Sidebar';
 import { TopBar } from './components/layout/TopBar';
+import { InstallationWizard } from './components/onboarding/InstallationWizard';
+import { InviteAcceptScreen } from './components/onboarding/InviteAcceptScreen';
 import { SubscriptionDetailDrawer } from './components/subscriptions/SubscriptionDetailDrawer';
 import { SubscriptionModal } from './components/subscriptions/SubscriptionModal';
 import { SubVaultProvider, useSubVault } from './context/SubVaultContext';
@@ -28,11 +30,11 @@ import { ReportsPage } from './pages/ReportsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { SubscriptionsPage } from './pages/SubscriptionsPage';
 
-function extractResetTokenFromLocation(): string {
+function extractQueryParam(key: string): string {
   if (typeof window === 'undefined') return '';
   try {
     const params = new URLSearchParams(window.location.search);
-    return params.get('resetToken')?.trim() || '';
+    return params.get(key)?.trim() || '';
   } catch {
     return '';
   }
@@ -45,6 +47,7 @@ const AuthScreen: React.FC<{ initialResetToken?: string; onClearUrlToken?: () =>
   const {
     db,
     t,
+    systemStatus,
     login,
     register,
     requestPasswordReset,
@@ -55,6 +58,7 @@ const AuthScreen: React.FC<{ initialResetToken?: string; onClearUrlToken?: () =>
     updateSettings,
   } = useSubVault();
   const lang = db.settings.language;
+  const publicRegistrationEnabled = systemStatus?.publicRegistrationEnabled === true;
 
   const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset'>(() =>
     initialResetToken ? 'reset' : 'login'
@@ -74,7 +78,16 @@ const AuthScreen: React.FC<{ initialResetToken?: string; onClearUrlToken?: () =>
     }
   }, [initialResetToken]);
 
+  useEffect(() => {
+    if (!publicRegistrationEnabled && mode === 'register') {
+      setMode('login');
+    }
+  }, [publicRegistrationEnabled, mode]);
+
   const switchMode = (nextMode: 'login' | 'register' | 'forgot' | 'reset') => {
+    if (nextMode === 'register' && !publicRegistrationEnabled) {
+      return;
+    }
     setMode(nextMode);
     setLocalError('');
     setSuccessMessage('');
@@ -193,7 +206,7 @@ const AuthScreen: React.FC<{ initialResetToken?: string; onClearUrlToken?: () =>
           </button>
         </div>
 
-        {(mode === 'login' || mode === 'register') && (
+        {(mode === 'login' || mode === 'register') && publicRegistrationEnabled && (
           <div className="mt-6 grid grid-cols-2 rounded-xl bg-zinc-100 dark:bg-white/[0.04] p-1">
             <button
               type="button"
@@ -220,6 +233,19 @@ const AuthScreen: React.FC<{ initialResetToken?: string; onClearUrlToken?: () =>
           </div>
         )}
 
+        {mode === 'login' && !publicRegistrationEnabled && (
+          <div className="mt-6">
+            <h2 className="text-base font-bold text-zinc-900 dark:text-white">
+              {lang === 'ar' ? 'تسجيل الدخول' : 'Sign In'}
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+              {lang === 'ar'
+                ? 'التسجيل العام معطّل. الدخول متاح للحسابات الحالية أو عبر روابط الدعوة.'
+                : 'Public registration is disabled. Sign in with an existing account or use an invitation link.'}
+            </p>
+          </div>
+        )}
+
         {mode === 'forgot' && (
           <div className="mt-6">
             <h2 className="text-base font-bold text-zinc-900 dark:text-white">
@@ -242,7 +268,7 @@ const AuthScreen: React.FC<{ initialResetToken?: string; onClearUrlToken?: () =>
           </div>
         )}
 
-        {(mode === 'login' || mode === 'register') && (
+        {(mode === 'login' || mode === 'register') && publicRegistrationEnabled && (
           <p className="mt-4 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
             {t.header.signedOutDesc}
           </p>
@@ -412,6 +438,7 @@ const SubVaultShell: React.FC = () => {
   const {
     db,
     activeModule,
+    systemStatus,
     authStatus,
     syncError,
     clearSyncError,
@@ -425,7 +452,10 @@ const SubVaultShell: React.FC = () => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [migrationStatus, setMigrationStatus] = useState<string | null>(null);
   const [urlResetToken, setUrlResetToken] = useState<string>(() =>
-    extractResetTokenFromLocation()
+    extractQueryParam('resetToken')
+  );
+  const [urlInviteToken, setUrlInviteToken] = useState<string>(() =>
+    extractQueryParam('inviteToken')
   );
   const lang = db.settings.language;
 
@@ -434,6 +464,15 @@ const SubVaultShell: React.FC = () => {
     if (typeof window !== 'undefined' && window.location.search.includes('resetToken')) {
       const url = new URL(window.location.href);
       url.searchParams.delete('resetToken');
+      window.history.replaceState({}, document.title, url.pathname + url.search);
+    }
+  };
+
+  const clearUrlInviteToken = () => {
+    setUrlInviteToken('');
+    if (typeof window !== 'undefined' && window.location.search.includes('inviteToken')) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('inviteToken');
       window.history.replaceState({}, document.title, url.pathname + url.search);
     }
   };
@@ -449,6 +488,16 @@ const SubVaultShell: React.FC = () => {
         </div>
       </div>
     );
+  }
+
+  // Block all normal application access until initial setup is completed and locked
+  if (systemStatus && !systemStatus.installationCompleted) {
+    return <InstallationWizard />;
+  }
+
+  // Dedicated invitation onboarding flow (?inviteToken=...)
+  if (urlInviteToken) {
+    return <InviteAcceptScreen token={urlInviteToken} onDone={clearUrlInviteToken} />;
   }
 
   if (authStatus === 'unauthenticated' || urlResetToken) {

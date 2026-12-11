@@ -215,3 +215,75 @@ export const emailChangeRequests = pgTable(
     index('idx_email_change_requests_user_created').on(t.userId, t.createdAt),
   ]
 );
+
+/**
+ * Singleton system configuration controlling first-installation lock and public registration.
+ */
+export const systemSettings = pgTable(
+  'system_settings',
+  {
+    id: smallint('id').default(1).primaryKey(),
+    installationCompleted: boolean('installation_completed').notNull().default(false),
+    installationCompletedAt: timestamp('installation_completed_at', { withTimezone: true }),
+    installedByUserId: uuid('installed_by_user_id').references(() => users.id, {
+      onDelete: 'restrict',
+    }),
+    publicRegistrationEnabled: boolean('public_registration_enabled').notNull().default(false),
+    updatedByUserId: uuid('updated_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check('chk_system_settings_singleton', sql`${t.id} = 1`),
+  ]
+);
+
+/**
+ * Time-limited, single-use onboarding invitations issued by Super Administrators.
+ * Only SHA-256 hex (`token_hash`) is persisted; raw tokens are never stored.
+ */
+export const userInvitations = pgTable(
+  'user_invitations',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    email: citext('email').notNull(),
+    platformRole: varchar('platform_role', { length: 24 }).notNull().default('user'),
+    workspaceId: uuid('workspace_id').references(() => workspaces.id, {
+      onDelete: 'cascade',
+    }),
+    workspaceRole: workspaceRoleEnum('workspace_role'),
+    tokenHash: char('token_hash', { length: 64 }).notNull().unique(),
+    invitedBy: uuid('invited_by')
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    acceptedAt: timestamp('accepted_at', { withTimezone: true }),
+    acceptedByUserId: uuid('accepted_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    revokedBy: uuid('revoked_by').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check('chk_user_invitations_platform_role', sql`${t.platformRole} IN ('super_admin', 'user')`),
+    check(
+      'chk_user_invitations_workspace_pair',
+      sql`(${t.workspaceId} IS NULL AND ${t.workspaceRole} IS NULL) OR (${t.workspaceId} IS NOT NULL AND ${t.workspaceRole} IS NOT NULL AND ${t.workspaceRole} <> 'owner')`
+    ),
+    check(
+      'chk_user_invitations_state_exclusive',
+      sql`NOT (${t.acceptedAt} IS NOT NULL AND ${t.revokedAt} IS NOT NULL)`
+    ),
+    index('idx_user_invitations_email').on(t.email),
+    index('idx_user_invitations_created_at').on(t.createdAt),
+    uniqueIndex('uq_user_invitations_pending_email')
+      .on(t.email)
+      .where(sql`${t.acceptedAt} IS NULL AND ${t.revokedAt} IS NULL`),
+  ]
+);
+
