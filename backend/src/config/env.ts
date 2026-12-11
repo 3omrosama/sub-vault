@@ -101,6 +101,32 @@ const envSchema = z
     MINIO_BUCKET: z.string().min(3).max(63).default('subvault-invoices'),
     MINIO_ACCESS_KEY: z.string().optional(),
     MINIO_SECRET_KEY: z.string().optional(),
+    SYSTEM_SMTP_HOST: z
+      .string()
+      .trim()
+      .min(1)
+      .max(255)
+      .refine((v) => !/[\s\r\n]/.test(v), 'SYSTEM_SMTP_HOST must not contain whitespace')
+      .optional(),
+    SYSTEM_SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
+    SYSTEM_SMTP_ENCRYPTION: z.enum(['none', 'ssl_tls', 'starttls']).default('starttls'),
+    SYSTEM_SMTP_USERNAME: z
+      .string()
+      .refine((v) => !/[\r\n]/.test(v), 'SYSTEM_SMTP_USERNAME must not contain CR or LF characters')
+      .transform((v) => v.trim())
+      .refine(
+        (v) => v.length > 0 && v.length <= 255,
+        'SYSTEM_SMTP_USERNAME must be between 1 and 255 characters'
+      )
+      .optional(),
+    SYSTEM_SMTP_PASSWORD: z.string().min(1).max(512).optional(),
+    SYSTEM_SMTP_SENDER_NAME: z.string().trim().min(1).max(120).default('SubVault'),
+    SYSTEM_SMTP_SENDER_EMAIL: z
+      .string()
+      .trim()
+      .email('SYSTEM_SMTP_SENDER_EMAIL must be a valid email address')
+      .max(255)
+      .optional(),
     WORKER_INTERVAL_MS: z.coerce.number().int().min(5000).default(60000),
     LOG_LEVEL: z
       .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
@@ -133,6 +159,37 @@ const envSchema = z
         code: z.ZodIssueCode.custom,
         path: ['MINIO_ACCESS_KEY'],
         message: 'MINIO_ACCESS_KEY and MINIO_SECRET_KEY (or *_FILE) are required when STORAGE_DRIVER=minio.',
+      });
+    }
+
+    const hasSystemSmtpHost = Boolean(data.SYSTEM_SMTP_HOST);
+    const hasSystemSmtpSender = Boolean(data.SYSTEM_SMTP_SENDER_EMAIL);
+    const hasSystemSmtpUser = Boolean(data.SYSTEM_SMTP_USERNAME);
+    const hasSystemSmtpPass = Boolean(data.SYSTEM_SMTP_PASSWORD);
+
+    if (hasSystemSmtpHost !== hasSystemSmtpSender) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [hasSystemSmtpHost ? 'SYSTEM_SMTP_SENDER_EMAIL' : 'SYSTEM_SMTP_HOST'],
+        message:
+          'SYSTEM_SMTP_HOST and SYSTEM_SMTP_SENDER_EMAIL must both be configured together to enable system SMTP.',
+      });
+    }
+
+    if (hasSystemSmtpUser !== hasSystemSmtpPass) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [hasSystemSmtpUser ? 'SYSTEM_SMTP_PASSWORD' : 'SYSTEM_SMTP_USERNAME'],
+        message: 'SYSTEM_SMTP_USERNAME and SYSTEM_SMTP_PASSWORD must both be configured together.',
+      });
+    }
+
+    if ((hasSystemSmtpUser || hasSystemSmtpPass) && (!hasSystemSmtpHost || !hasSystemSmtpSender)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SYSTEM_SMTP_HOST'],
+        message:
+          'SYSTEM_SMTP_USERNAME and SYSTEM_SMTP_PASSWORD cannot be configured when SYSTEM_SMTP_HOST and SYSTEM_SMTP_SENDER_EMAIL are absent.',
       });
     }
   });
@@ -205,6 +262,21 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
   const minioSecretKey =
     resolveEnvOrFile(source, 'MINIO_SECRET_KEY') ?? resolveEnvOrFile(source, 'MINIO_ROOT_PASSWORD');
 
+  const systemSmtpHost = resolveEnvOrFile(source, 'SYSTEM_SMTP_HOST');
+  const systemSmtpPort = source.SYSTEM_SMTP_PORT?.trim() || undefined;
+  const systemSmtpEncryption = source.SYSTEM_SMTP_ENCRYPTION?.trim() || undefined;
+  const rawSystemSmtpUsername = source.SYSTEM_SMTP_USERNAME_FILE?.trim()
+    ? resolveEnvOrFile(source, 'SYSTEM_SMTP_USERNAME')
+    : source.SYSTEM_SMTP_USERNAME;
+  const systemSmtpUsername =
+    rawSystemSmtpUsername !== undefined &&
+    (rawSystemSmtpUsername.trim().length > 0 || /[\r\n]/.test(rawSystemSmtpUsername))
+      ? rawSystemSmtpUsername
+      : undefined;
+  const systemSmtpPassword = resolveEnvOrFile(source, 'SYSTEM_SMTP_PASSWORD');
+  const systemSmtpSenderName = source.SYSTEM_SMTP_SENDER_NAME?.trim() || undefined;
+  const systemSmtpSenderEmail = resolveEnvOrFile(source, 'SYSTEM_SMTP_SENDER_EMAIL')?.toLowerCase();
+
   const parsed = envSchema.safeParse({
     ...source,
     NODE_ENV: nodeEnv,
@@ -220,6 +292,13 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     MINIO_USE_SSL: minioUseSsl,
     MINIO_ACCESS_KEY: minioAccessKey,
     MINIO_SECRET_KEY: minioSecretKey,
+    SYSTEM_SMTP_HOST: systemSmtpHost,
+    SYSTEM_SMTP_PORT: systemSmtpPort,
+    SYSTEM_SMTP_ENCRYPTION: systemSmtpEncryption,
+    SYSTEM_SMTP_USERNAME: systemSmtpUsername,
+    SYSTEM_SMTP_PASSWORD: systemSmtpPassword,
+    SYSTEM_SMTP_SENDER_NAME: systemSmtpSenderName,
+    SYSTEM_SMTP_SENDER_EMAIL: systemSmtpSenderEmail,
   });
 
   if (!parsed.success) {

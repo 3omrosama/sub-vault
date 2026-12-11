@@ -141,10 +141,10 @@ export function createNotificationsRouter(db: SubVaultDb, env: AppEnv): Router {
   router.get(
     '/notification-channels',
     requireAuth,
-    createRequirePermission(db, 'workspace:read', { allowArchived: true }),
+    createRequirePermission(db, 'workspace:read'),
     async (req, res, next) => {
       try {
-        const data = await listNotificationChannels(db, req.workspace!.id);
+        const data = await listNotificationChannels(db, req.workspace!.id, req.auth!.userId);
         res.status(200).json({ data });
       } catch (err) {
         next(err);
@@ -190,10 +190,10 @@ export function createNotificationsRouter(db: SubVaultDb, env: AppEnv): Router {
   router.get(
     '/smtp',
     requireAuth,
-    createRequirePermission(db, 'workspace:manage_settings', { allowArchived: true }),
+    createRequirePermission(db, 'workspace:manage_settings'),
     async (req, res, next) => {
       try {
-        const data = await getWorkspaceSmtpSettings(db, req.workspace!.id);
+        const data = await getWorkspaceSmtpSettings(db, req.workspace!.id, req.auth!.userId);
         res.status(200).json({ data });
       } catch (err) {
         next(err);

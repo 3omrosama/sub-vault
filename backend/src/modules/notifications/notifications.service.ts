@@ -8,7 +8,8 @@ import {
   workspaceNotificationChannels,
 } from '../../db/schema/index.js';
 import { writeAuditLog, type RequestMeta } from '../../shared/audit.js';
-import { notFound } from '../../shared/errors.js';
+import { badRequest, notFound } from '../../shared/errors.js';
+import { assertAuthorizedWorkspaceSmtpAccess } from './smtp.service.js';
 import {
   UUID_REGEX,
   getDaysUntil,
@@ -270,12 +271,59 @@ export async function dismissNotification(
   });
 }
 
-export async function listNotificationChannels(db: SubVaultDb, workspaceId: string) {
+export interface NotificationChannelSummaryDto {
+  id: string;
+  workspaceId: string;
+  channelType: 'in_app' | 'email' | 'telegram';
+  displayName: string;
+  isEnabled: boolean;
+  configured: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function toSafeChannelSummary(
+  row: typeof workspaceNotificationChannels.$inferSelect
+): NotificationChannelSummaryDto {
+  const routing = (row.routingConfig ?? {}) as Record<string, unknown>;
+  const configured =
+    row.channelType === 'email'
+      ? Boolean(
+          typeof routing.host === 'string' &&
+            routing.host.trim().length > 0 &&
+            typeof routing.senderEmail === 'string' &&
+            routing.senderEmail.trim().length > 0
+        )
+      : true;
+
+  return {
+    id: row.id,
+    workspaceId: row.workspaceId,
+    channelType: row.channelType,
+    displayName: row.displayName,
+    isEnabled: row.isEnabled,
+    configured,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export async function listNotificationChannels(
+  db: SubVaultDb,
+  workspaceId: string,
+  actorUserId: string
+): Promise<NotificationChannelSummaryDto[]> {
+  await assertAuthorizedWorkspaceSmtpAccess(db, workspaceId, actorUserId, {
+    requireManagePermission: false,
+  });
+
   return withWorkspaceTx(db, workspaceId, async (tx) => {
-    return tx
+    const rows = await tx
       .select()
       .from(workspaceNotificationChannels)
       .where(eq(workspaceNotificationChannels.workspaceId, workspaceId));
+
+    return rows.map(toSafeChannelSummary);
   });
 }
 
@@ -290,7 +338,18 @@ export async function createNotificationChannel(
     routingConfig?: Record<string, unknown>;
   },
   meta: RequestMeta
-) {
+): Promise<NotificationChannelSummaryDto> {
+  await assertAuthorizedWorkspaceSmtpAccess(db, workspaceId, actorUserId, {
+    requireManagePermission: true,
+  });
+
+  if (input.channelType === 'email') {
+    throw badRequest(
+      'EMAIL_CHANNEL_MANAGED_BY_SMTP_SETTINGS',
+      'Email/SMTP channels must be configured exclusively through the workspace SMTP settings endpoint.'
+    );
+  }
+
   return withWorkspaceTx(db, workspaceId, async (tx) => {
     const [created] = await tx
       .insert(workspaceNotificationChannels)
@@ -313,7 +372,7 @@ export async function createNotificationChannel(
       ...meta,
     });
 
-    return created!;
+    return toSafeChannelSummary(created!);
   });
 }
 

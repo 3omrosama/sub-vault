@@ -314,7 +314,6 @@ export function createAuthRouter(
         db,
         env,
         req.auth!.userId,
-        req.auth!.activeWorkspaceId,
         body,
         extractRequestMeta(req)
       );

@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -6,7 +6,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
+import { createServer as createViteServer, type ViteDevServer } from 'vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BACKEND_DIR = path.join(__dirname, 'backend');
@@ -19,11 +19,41 @@ const API_HOST = '127.0.0.1';
 const API_PORT = 4000;
 const WEB_PORT = 3000;
 
+type BackendState = 'starting' | 'ready' | 'unavailable';
+
 interface PreviewSecrets {
   dbAppPassword: string;
   jwtSecret: string;
   cookieSecret: string;
   vaultKek: string;
+}
+
+function runCommandAsync(
+  command: string,
+  args: string[],
+  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: 'inherit',
+    });
+    child.once('error', reject);
+    child.once('exit', (code, signal) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(
+          new Error(
+            `Command "${command} ${args.join(' ')}" exited with ${
+              signal ? `signal ${signal}` : `code ${code ?? 'unknown'}`
+            }`
+          )
+        );
+      }
+    });
+  });
 }
 
 function loadOrCreatePreviewSecrets(): PreviewSecrets {
@@ -71,6 +101,7 @@ function checkTcpPort(host: string, port: number, timeoutMs = 800): Promise<bool
 
 function findPostgresBinDir(): string | null {
   const candidates = [
+    '/usr/lib/postgresql/17/bin',
     '/usr/lib/postgresql/16/bin',
     '/usr/lib/postgresql/15/bin',
     '/usr/lib/postgresql/14/bin',
@@ -83,25 +114,36 @@ function findPostgresBinDir(): string | null {
   return null;
 }
 
-function ensureBackendDependencies(): void {
+async function ensureBackendDependencies(): Promise<void> {
   if (!fs.existsSync(TSX_BIN) || !fs.existsSync(path.join(BACKEND_DIR, 'node_modules', 'pg'))) {
     console.log('[SubVault Server] Installing backend dependencies...');
-    execFileSync('npm', ['--prefix', BACKEND_DIR, 'ci', '--no-audit', '--no-fund'], {
+    await runCommandAsync('npm', ['--prefix', BACKEND_DIR, 'ci', '--no-audit', '--no-fund'], {
       cwd: __dirname,
-      stdio: 'inherit',
     });
   }
 }
 
-async function ensurePostgresRunning(adminPassword: string): Promise<void> {
-  if (await checkTcpPort('127.0.0.1', 5432)) {
-    return;
+async function ensurePostgresRunning(
+  dbHost: string,
+  dbPort: number,
+  adminPassword: string
+): Promise<boolean> {
+  if (await checkTcpPort(dbHost, dbPort)) {
+    return true;
+  }
+
+  const isLocalHost = dbHost === '127.0.0.1' || dbHost === 'localhost';
+  if (!isLocalHost) {
+    console.warn(`[SubVault Server] PostgreSQL is not reachable at ${dbHost}:${dbPort}.`);
+    return false;
   }
 
   const pgBin = findPostgresBinDir();
   if (!pgBin) {
-    console.warn('[SubVault Server] No local PostgreSQL binaries found in /usr/lib/postgresql/*/bin.');
-    return;
+    console.warn(
+      '[SubVault Server] No local PostgreSQL binaries found in /usr/lib/postgresql/*/bin and no database is listening on 127.0.0.1:5432.'
+    );
+    return false;
   }
 
   const pgRunDir = '/tmp/pg_run';
@@ -109,55 +151,48 @@ async function ensurePostgresRunning(adminPassword: string): Promise<void> {
   fs.mkdirSync(pgRunDir, { recursive: true });
 
   try {
-    execFileSync('sh', ['-c', 'id postgres >/dev/null 2>&1 || useradd -r -M -s /bin/sh postgres'], {
-      stdio: 'inherit',
-    });
-    execFileSync('chown', ['-R', 'postgres:postgres', PG_DATA_DIR, pgRunDir], {
-      stdio: 'inherit',
-    });
+    await runCommandAsync('sh', [
+      '-c',
+      'id postgres >/dev/null 2>&1 || useradd -r -M -s /bin/sh postgres',
+    ]);
+    await runCommandAsync('chown', ['-R', 'postgres:postgres', PG_DATA_DIR, pgRunDir]);
 
     if (!fs.existsSync(path.join(PG_DATA_DIR, 'PG_VERSION'))) {
       const pwFile = '/tmp/subvault_pg_init_pw';
       fs.writeFileSync(pwFile, `${adminPassword}\n`, { mode: 0o600 });
-      execFileSync('chown', ['postgres:postgres', pwFile], { stdio: 'inherit' });
+      await runCommandAsync('chown', ['postgres:postgres', pwFile]);
       try {
-        execFileSync(
-          'su',
-          [
-            '-s',
-            '/bin/sh',
-            'postgres',
-            '-c',
-            `${pgBin}/initdb -D ${PG_DATA_DIR} -U postgres --encoding=UTF8 --auth-host=scram-sha-256 --auth-local=trust --pwfile=${pwFile}`,
-          ],
-          { stdio: 'inherit' }
-        );
+        await runCommandAsync('su', [
+          '-s',
+          '/bin/sh',
+          'postgres',
+          '-c',
+          `${pgBin}/initdb -D ${PG_DATA_DIR} -U postgres --encoding=UTF8 --auth-host=scram-sha-256 --auth-local=trust --pwfile=${pwFile}`,
+        ]);
       } finally {
         fs.rmSync(pwFile, { force: true });
       }
     }
 
-    execFileSync(
-      'su',
-      [
-        '-s',
-        '/bin/sh',
-        'postgres',
-        '-c',
-        `${pgBin}/pg_ctl -D ${PG_DATA_DIR} -o "-k ${pgRunDir} -h 127.0.0.1 -p 5432" -l ${PG_DATA_DIR}/logfile start`,
-      ],
-      { stdio: 'inherit' }
-    );
+    await runCommandAsync('su', [
+      '-s',
+      '/bin/sh',
+      'postgres',
+      '-c',
+      `${pgBin}/pg_ctl -D ${PG_DATA_DIR} -o "-k ${pgRunDir} -h 127.0.0.1 -p ${dbPort}" -l ${PG_DATA_DIR}/logfile start`,
+    ]);
   } catch (err) {
     console.warn('[SubVault Server] Could not start PostgreSQL cluster automatically:', err);
   }
 
   for (let i = 0; i < 20; i += 1) {
-    if (await checkTcpPort('127.0.0.1', 5432)) {
-      return;
+    if (await checkTcpPort(dbHost, dbPort)) {
+      return true;
     }
     await new Promise((r) => setTimeout(r, 250));
   }
+
+  return false;
 }
 
 function buildBackendEnv(secrets: PreviewSecrets): NodeJS.ProcessEnv {
@@ -211,14 +246,14 @@ function buildBackendEnv(secrets: PreviewSecrets): NodeJS.ProcessEnv {
   };
 }
 
-function bootstrapDatabaseAndMigrations(backendEnv: NodeJS.ProcessEnv): void {
+async function bootstrapDatabaseAndMigrations(backendEnv: NodeJS.ProcessEnv): Promise<void> {
   const dbName = backendEnv.DB_NAME!;
   if (!/^[a-z_][a-z0-9_]{0,62}$/.test(dbName)) {
     throw new Error(`Invalid preview database name: ${dbName}`);
   }
   const adminUrl = `postgresql://${encodeURIComponent(backendEnv.DB_ADMIN_USER!)}:${encodeURIComponent(backendEnv.DB_ADMIN_PASSWORD!)}@${backendEnv.DB_HOST}:${backendEnv.DB_PORT}/postgres`;
 
-  execFileSync(
+  await runCommandAsync(
     process.execPath,
     [
       '--input-type=module',
@@ -236,57 +271,63 @@ function bootstrapDatabaseAndMigrations(backendEnv: NodeJS.ProcessEnv): void {
       }
       `,
     ],
-    { cwd: BACKEND_DIR, env: backendEnv, stdio: 'inherit' }
+    { cwd: BACKEND_DIR, env: backendEnv }
   );
 
-  execFileSync(TSX_BIN, ['src/db/migrate.ts'], {
+  await runCommandAsync(TSX_BIN, ['src/db/migrate.ts'], {
     cwd: BACKEND_DIR,
     env: backendEnv,
-    stdio: 'inherit',
   });
 }
 
-async function waitForBackendReady(timeoutMs = 15000): Promise<void> {
+async function waitForBackendReady(timeoutMs = 15000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const res = await fetch(`http://${API_HOST}:${API_PORT}/api/v1/health/ready`);
-      if (res.ok) return;
+      if (res.ok) return true;
     } catch {
       // Backend still starting
     }
     await new Promise((r) => setTimeout(r, 200));
   }
-  console.warn('[SubVault Server] Backend health check did not respond within timeout; continuing.');
+  console.warn('[SubVault Server] Backend health check did not respond within timeout.');
+  return false;
 }
 
 async function startServer() {
-  ensureBackendDependencies();
   const secrets = loadOrCreatePreviewSecrets();
   const backendEnv = buildBackendEnv(secrets);
 
-  await ensurePostgresRunning(backendEnv.DB_ADMIN_PASSWORD!);
-  bootstrapDatabaseAndMigrations(backendEnv);
-
-  const apiProc: ChildProcess = spawn(TSX_BIN, ['src/server.ts'], {
-    cwd: BACKEND_DIR,
-    env: backendEnv,
-    stdio: 'inherit',
-  });
-
-  const workerProc: ChildProcess = spawn(TSX_BIN, ['src/worker.ts'], {
-    cwd: BACKEND_DIR,
-    env: backendEnv,
-    stdio: 'inherit',
-  });
-
-  await waitForBackendReady();
+  let backendState: BackendState = 'starting';
+  let backendStatusMessage = 'Backend API is starting up.';
+  let apiProc: ChildProcess | null = null;
+  let workerProc: ChildProcess | null = null;
+  let viteServer: ViteDevServer | null = null;
+  let stopping = false;
 
   const app = express();
   app.set('trust proxy', 1);
 
   // Proxy /api/* to the internal Express + PostgreSQL backend without buffering streams
-  app.use('/api', (req, res) => {
+  app.use('/api', async (req, res) => {
+    if (backendState === 'starting') {
+      const waitDeadline = Date.now() + 4000;
+      while (backendState === 'starting' && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    }
+
+    if (backendState !== 'ready') {
+      res.status(503).json({
+        error: {
+          code: 'BACKEND_UNAVAILABLE',
+          message: backendStatusMessage,
+        },
+      });
+      return;
+    }
+
     const proxyHeaders: http.OutgoingHttpHeaders = { ...req.headers };
     proxyHeaders.host = `${API_HOST}:${API_PORT}`;
 
@@ -327,6 +368,8 @@ async function startServer() {
     req.pipe(proxyReq);
   });
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.join(__dirname, 'dist');
     app.use(express.static(distDir));
@@ -334,33 +377,119 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
-    const vite = await createViteServer({
+    viteServer = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true',
+        allowedHosts: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        watch: process.env.DISABLE_HMR === 'true' ? null : {},
       },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use(viteServer.middlewares);
   }
 
-  const httpServer = app.listen(WEB_PORT, '0.0.0.0', () => {
-    console.log(`[SubVault] Full-stack server running at http://0.0.0.0:${WEB_PORT}`);
+  httpServer.on('error', (err) => {
+    console.error('[SubVault Server] HTTP server error:', err);
   });
 
-  let stopping = false;
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once('error', reject);
+    httpServer.listen(WEB_PORT, '0.0.0.0', () => {
+      httpServer.off('error', reject);
+      console.log(`[SubVault] Web server listening at http://0.0.0.0:${WEB_PORT}`);
+      resolve();
+    });
+  });
+
+  // Bootstrap PostgreSQL, migrations, and backend API/worker asynchronously so port 3000 stays responsive
+  void (async () => {
+    try {
+      await ensureBackendDependencies();
+      const dbHost = backendEnv.DB_HOST || '127.0.0.1';
+      const dbPort = Number(backendEnv.DB_PORT || '5432');
+      const pgReady = await ensurePostgresRunning(dbHost, dbPort, backendEnv.DB_ADMIN_PASSWORD!);
+
+      if (!pgReady) {
+        backendState = 'unavailable';
+        backendStatusMessage =
+          'PostgreSQL is not available in this environment. Start PostgreSQL or configure DB_HOST/DB_PORT to enable backend API routes.';
+        console.warn(`[SubVault Server] ${backendStatusMessage}`);
+        return;
+      }
+
+      if (stopping) return;
+      await bootstrapDatabaseAndMigrations(backendEnv);
+      if (stopping) return;
+
+      apiProc = spawn(TSX_BIN, ['src/server.ts'], {
+        cwd: BACKEND_DIR,
+        env: backendEnv,
+        stdio: 'inherit',
+      });
+      apiProc.on('error', (err) => {
+        console.error('[SubVault Server] Backend API process error:', err);
+        backendState = 'unavailable';
+        backendStatusMessage = 'Backend API process failed to start.';
+      });
+      apiProc.on('exit', (code, signal) => {
+        if (!stopping) {
+          console.warn(
+            `[SubVault Server] Backend API exited unexpectedly (code=${code}, signal=${signal}).`
+          );
+          backendState = 'unavailable';
+          backendStatusMessage = 'Backend API process stopped unexpectedly.';
+        }
+      });
+
+      workerProc = spawn(TSX_BIN, ['src/worker.ts'], {
+        cwd: BACKEND_DIR,
+        env: backendEnv,
+        stdio: 'inherit',
+      });
+      workerProc.on('error', (err) => {
+        console.error('[SubVault Server] Background worker process error:', err);
+      });
+      workerProc.on('exit', (code, signal) => {
+        if (!stopping) {
+          console.warn(
+            `[SubVault Server] Background worker exited unexpectedly (code=${code}, signal=${signal}).`
+          );
+        }
+      });
+
+      const healthy = await waitForBackendReady();
+      if (!stopping) {
+        if (healthy) {
+          backendState = 'ready';
+          backendStatusMessage = 'Backend API ready.';
+          console.log(`[SubVault] Backend API ready at http://${API_HOST}:${API_PORT}`);
+        } else {
+          backendState = 'unavailable';
+          backendStatusMessage = 'Backend API did not pass readiness check.';
+        }
+      }
+    } catch (err) {
+      backendState = 'unavailable';
+      backendStatusMessage =
+        err instanceof Error ? err.message : 'Backend initialization failed.';
+      console.error('[SubVault Server] Backend startup failed (web server remains online):', err);
+    }
+  })();
+
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
-    apiProc.kill('SIGTERM');
-    workerProc.kill('SIGTERM');
+    apiProc?.kill('SIGTERM');
+    workerProc?.kill('SIGTERM');
+    void viteServer?.close();
     httpServer.close(() => {
       process.exit(0);
     });
     httpServer.closeIdleConnections?.();
     setTimeout(() => {
-      apiProc.kill('SIGKILL');
-      workerProc.kill('SIGKILL');
+      apiProc?.kill('SIGKILL');
+      workerProc?.kill('SIGKILL');
       process.exit(0);
     }, 2000).unref();
   };

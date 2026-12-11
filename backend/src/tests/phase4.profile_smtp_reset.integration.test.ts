@@ -279,6 +279,7 @@ describe('Phase 4 Enhancement — MinIO Profile Avatars, Independent VAULT_KEK, 
   let app: ReturnType<typeof createApp>;
   let mockMinio: Awaited<ReturnType<typeof startLocalMockMinioS3Server>>;
   let mockSmtp: Awaited<ReturnType<typeof startLocalMockSmtpServer>>;
+  let mockSystemSmtp: Awaited<ReturnType<typeof startLocalMockSmtpServer>>;
   const TRUSTED_ORIGIN = 'http://192.168.2.251:1721';
   const FIXED_VAULT_KEK = 'test_vault_kek_secret_minimum_thirty_two_characters_003';
 
@@ -306,6 +307,7 @@ describe('Phase 4 Enhancement — MinIO Profile Avatars, Independent VAULT_KEK, 
   beforeAll(async () => {
     mockMinio = await startLocalMockMinioS3Server();
     mockSmtp = await startLocalMockSmtpServer();
+    mockSystemSmtp = await startLocalMockSmtpServer();
     ctx = await bootstrapTestDatabase();
 
     const env = loadEnv({
@@ -327,6 +329,13 @@ describe('Phase 4 Enhancement — MinIO Profile Avatars, Independent VAULT_KEK, 
       MINIO_BUCKET: 'subvault-invoices',
       MINIO_ACCESS_KEY: 'subvaultminio',
       MINIO_SECRET_KEY: 'subvaultminio_secret_key_2026',
+      SYSTEM_SMTP_HOST: '127.0.0.1',
+      SYSTEM_SMTP_PORT: String(mockSystemSmtp.port),
+      SYSTEM_SMTP_ENCRYPTION: 'none',
+      SYSTEM_SMTP_USERNAME: 'system-mailer@subvault.local',
+      SYSTEM_SMTP_PASSWORD: 'SystemSmtpSecretPassword#2026',
+      SYSTEM_SMTP_SENDER_NAME: 'SubVault System',
+      SYSTEM_SMTP_SENDER_EMAIL: 'system@subvault.local',
       AUTH_RATE_LIMIT_MAX: '200',
       LOG_LEVEL: 'silent',
     });
@@ -360,6 +369,9 @@ describe('Phase 4 Enhancement — MinIO Profile Avatars, Independent VAULT_KEK, 
   });
 
   afterAll(async () => {
+    if (mockSystemSmtp) {
+      await mockSystemSmtp.close();
+    }
     if (mockSmtp) {
       await mockSmtp.close();
     }
@@ -692,7 +704,8 @@ describe('Phase 4 Enhancement — MinIO Profile Avatars, Independent VAULT_KEK, 
 
   it('verifies email address change via 6-digit SMTP verification code before updating users.email', async () => {
     const targetNewEmail = 'owner-verified-new@subvault.local';
-    const beforeMsgCount = mockSmtp.messages.length;
+    const beforeSystemMsgCount = mockSystemSmtp.messages.length;
+    const beforeWorkspaceMsgCount = mockSmtp.messages.length;
 
     const reqChangeRes = await request(app)
       .post('/api/v1/auth/me/email/request-change')
@@ -706,8 +719,9 @@ describe('Phase 4 Enhancement — MinIO Profile Avatars, Independent VAULT_KEK, 
     expect(reqChangeRes.status).toBe(200);
     expect(reqChangeRes.body.data.pendingEmail).toBe(targetNewEmail);
 
-    expect(mockSmtp.messages.length).toBe(beforeMsgCount + 1);
-    const verificationMail = mockSmtp.messages[mockSmtp.messages.length - 1]!;
+    expect(mockSystemSmtp.messages.length).toBe(beforeSystemMsgCount + 1);
+    expect(mockSmtp.messages.length).toBe(beforeWorkspaceMsgCount);
+    const verificationMail = mockSystemSmtp.messages[mockSystemSmtp.messages.length - 1]!;
     expect(verificationMail.rcptTo.join(',')).toContain(targetNewEmail);
 
     const codeMatch = verificationMail.decodedText.match(/\b(\d{6})\b/);
@@ -751,7 +765,8 @@ describe('Phase 4 Enhancement — MinIO Profile Avatars, Independent VAULT_KEK, 
   });
 
   it('executes Forgot Password & Reset Password with hashed single-use tokens, anti-enumeration, and session revocation', async () => {
-    const beforeMsgCount = mockSmtp.messages.length;
+    const beforeSystemMsgCount = mockSystemSmtp.messages.length;
+    const beforeWorkspaceMsgCount = mockSmtp.messages.length;
 
     const unknownRes = await request(app)
       .post('/api/v1/auth/forgot-password')
@@ -759,7 +774,8 @@ describe('Phase 4 Enhancement — MinIO Profile Avatars, Independent VAULT_KEK, 
       .send({ email: 'nonexistent-user@subvault.local' });
     expect(unknownRes.status).toBe(200);
     expect(unknownRes.body.data.accepted).toBe(true);
-    expect(mockSmtp.messages.length).toBe(beforeMsgCount);
+    expect(mockSystemSmtp.messages.length).toBe(beforeSystemMsgCount);
+    expect(mockSmtp.messages.length).toBe(beforeWorkspaceMsgCount);
 
     const knownRes = await request(app)
       .post('/api/v1/auth/forgot-password')
@@ -768,9 +784,10 @@ describe('Phase 4 Enhancement — MinIO Profile Avatars, Independent VAULT_KEK, 
     expect(knownRes.status).toBe(200);
     expect(knownRes.body.data.accepted).toBe(true);
     expect(knownRes.body.data.message).toBe(unknownRes.body.data.message);
-    expect(mockSmtp.messages.length).toBe(beforeMsgCount + 1);
+    expect(mockSystemSmtp.messages.length).toBe(beforeSystemMsgCount + 1);
+    expect(mockSmtp.messages.length).toBe(beforeWorkspaceMsgCount);
 
-    const resetEmail = mockSmtp.messages[mockSmtp.messages.length - 1]!;
+    const resetEmail = mockSystemSmtp.messages[mockSystemSmtp.messages.length - 1]!;
     expect(resetEmail.rcptTo.join(',')).toContain(owner.email);
 
     const tokenMatch = resetEmail.decodedText.match(/resetToken=([A-Za-z0-9_-]{32,128})/);

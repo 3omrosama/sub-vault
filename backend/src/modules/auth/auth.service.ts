@@ -27,7 +27,10 @@ import { DEFAULT_WORKSPACE_CATEGORIES } from '../../shared/defaultCategories.js'
 import { AppError, badRequest, conflict, notFound, unauthorized } from '../../shared/errors.js';
 import { sendSmtpMail } from '../../shared/smtpTransport.js';
 import type { ObjectStorageDriver } from '../../shared/storage.js';
-import { resolveActiveSmtpConfigForUser } from '../notifications/smtp.service.js';
+import {
+  resolveSystemSmtpConfig,
+  sanitizeSmtpErrorMessage,
+} from '../notifications/smtp.service.js';
 
 export interface RequestMeta {
   ipAddress: string | null;
@@ -959,7 +962,6 @@ export async function requestUserEmailChange(
   db: SubVaultDb,
   env: AppEnv,
   userId: string,
-  activeWorkspaceId: string | null,
   input: {
     newEmail: string;
     currentPassword: string;
@@ -967,7 +969,7 @@ export async function requestUserEmailChange(
   meta: RequestMeta
 ) {
   const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-  if (!user || !user.isActive) {
+  if (!user || !user.isActive || user.suspendedAt !== null) {
     throw unauthorized('Account is inactive.');
   }
 
@@ -1001,18 +1003,13 @@ export async function requestUserEmailChange(
     );
   }
 
-  const resolvedSmtp = await resolveActiveSmtpConfigForUser(
-    db,
-    env,
-    userId,
-    activeWorkspaceId
-  );
-
-  if (!resolvedSmtp) {
-    throw badRequest(
-      'SMTP_NOT_CONFIGURED',
-      'Email & SMTP must be configured and enabled in Settings before sending an email verification code.'
-    );
+  const systemSmtp = resolveSystemSmtpConfig(env);
+  if (!systemSmtp) {
+    throw new AppError({
+      statusCode: 503,
+      code: 'SYSTEM_SMTP_NOT_CONFIGURED',
+      message: 'System email delivery is not configured. Contact your administrator.',
+    });
   }
 
   const verificationCode = crypto.randomInt(100000, 1000000).toString();
@@ -1044,7 +1041,7 @@ export async function requestUserEmailChange(
   });
 
   try {
-    await sendSmtpMail(resolvedSmtp.config, {
+    await sendSmtpMail(systemSmtp, {
       to: normalizedNewEmail,
       subject: 'SubVault — Verify Your New Email Address',
       text: [
@@ -1066,8 +1063,8 @@ export async function requestUserEmailChange(
       ].join(''),
     });
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : 'SMTP delivery error';
-    throw badRequest('SMTP_DELIVERY_FAILED', `Failed to send verification code email: ${rawMsg}`);
+    const safeMsg = sanitizeSmtpErrorMessage(err, systemSmtp);
+    throw badRequest('SMTP_DELIVERY_FAILED', `Failed to send verification code email: ${safeMsg}`);
   }
 
   await writeGlobalAuditLog(db, {
@@ -1208,13 +1205,33 @@ export async function requestPasswordReset(
     .where(eq(users.email, normalizedEmail))
     .limit(1);
 
-  if (!user || !user.isActive) {
+  if (!user || !user.isActive || user.suspendedAt !== null) {
     await writeGlobalAuditLog(db, {
       actorUserId: null,
       action: 'auth.password_reset_requested',
       entityType: 'user',
       entityId: null,
       afterState: { accountFound: false },
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+    return genericResponse;
+  }
+
+  const systemSmtp = resolveSystemSmtpConfig(env);
+  if (!systemSmtp) {
+    // Fail safely without creating reset tokens or falling back to any tenant/workspace SMTP
+    await writeGlobalAuditLog(db, {
+      actorUserId: user.id,
+      action: 'auth.password_reset_requested',
+      entityType: 'user',
+      entityId: user.id,
+      afterState: {
+        accountFound: true,
+        smtpDispatched: false,
+        reason: 'system_smtp_not_configured',
+      },
       ipAddress: meta.ipAddress,
       userAgent: meta.userAgent,
       requestId: meta.requestId,
@@ -1243,7 +1260,6 @@ export async function requestPasswordReset(
     });
   });
 
-  const resolvedSmtp = await resolveActiveSmtpConfigForUser(db, env, user.id);
   const baseAppUrl = (
     env.PUBLIC_APP_URL ||
     input.originUrl ||
@@ -1254,34 +1270,32 @@ export async function requestPasswordReset(
   const resetUrl = `${baseAppUrl}/?resetToken=${encodeURIComponent(rawToken)}`;
   let smtpDispatched = false;
 
-  if (resolvedSmtp) {
-    try {
-      await sendSmtpMail(resolvedSmtp.config, {
-        to: user.email,
-        subject: 'SubVault — Password Reset Request',
-        text: [
-          `Hello ${user.fullName},`,
-          '',
-          'We received a request to reset the password for your SubVault account.',
-          'Open the link below to set a new password (valid for 30 minutes, single use only):',
-          '',
-          resetUrl,
-          '',
-          'If you did not request a password reset, you can safely ignore this email.',
-        ].join('\n'),
-        html: [
-          '<div style="font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 12px; border: 1px solid #1e293b;">',
-          '<h2 style="margin: 0 0 12px; font-size: 18px; color: #38bdf8;">Reset Your SubVault Password</h2>',
-          `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${user.fullName}</strong>, click the button below to choose a new password for your SubVault account. This link is valid for <strong>30 minutes</strong> and can only be used once.</p>`,
-          `<div style="margin: 20px 0;"><a href="${resetUrl}" style="display: inline-block; padding: 12px 24px; background: #4f46e5; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 14px;">Reset Password</a></div>`,
-          '<p style="margin: 0; font-size: 12px; color: #94a3b8;">If you did not request a password reset, no changes have been made to your account.</p>',
-          '</div>',
-        ].join(''),
-      });
-      smtpDispatched = true;
-    } catch {
-      smtpDispatched = false;
-    }
+  try {
+    await sendSmtpMail(systemSmtp, {
+      to: user.email,
+      subject: 'SubVault — Password Reset Request',
+      text: [
+        `Hello ${user.fullName},`,
+        '',
+        'We received a request to reset the password for your SubVault account.',
+        'Open the link below to set a new password (valid for 30 minutes, single use only):',
+        '',
+        resetUrl,
+        '',
+        'If you did not request a password reset, you can safely ignore this email.',
+      ].join('\n'),
+      html: [
+        '<div style="font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 12px; border: 1px solid #1e293b;">',
+        '<h2 style="margin: 0 0 12px; font-size: 18px; color: #38bdf8;">Reset Your SubVault Password</h2>',
+        `<p style="margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: #cbd5e1;">Hello <strong>${user.fullName}</strong>, click the button below to choose a new password for your SubVault account. This link is valid for <strong>30 minutes</strong> and can only be used once.</p>`,
+        `<div style="margin: 20px 0;"><a href="${resetUrl}" style="display: inline-block; padding: 12px 24px; background: #4f46e5; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 14px;">Reset Password</a></div>`,
+        '<p style="margin: 0; font-size: 12px; color: #94a3b8;">If you did not request a password reset, no changes have been made to your account.</p>',
+        '</div>',
+      ].join(''),
+    });
+    smtpDispatched = true;
+  } catch {
+    smtpDispatched = false;
   }
 
   await writeGlobalAuditLog(db, {

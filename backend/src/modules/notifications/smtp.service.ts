@@ -2,15 +2,18 @@ import { and, desc, eq, isNull } from 'drizzle-orm';
 import type { AppEnv } from '../../config/env.js';
 import { withWorkspaceTx, type SubVaultDb } from '../../db/index.js';
 import {
+  organizations,
   secretAccessLogs,
   secretEntries,
   secretVersions,
+  users,
   workspaceMembers,
   workspaceNotificationChannels,
   workspaces,
 } from '../../db/schema/index.js';
+import { hasPermission, type WorkspaceRole } from '../../rbac/permissions.js';
 import { writeAuditLog, type RequestMeta } from '../../shared/audit.js';
-import { AppError, badRequest } from '../../shared/errors.js';
+import { AppError, badRequest, forbidden } from '../../shared/errors.js';
 import {
   sendSmtpMail,
   verifySmtpConnection,
@@ -21,6 +24,193 @@ import { decryptSecretPayload, encryptSecretPayload } from '../../shared/vaultCr
 import type { WorkspaceTx } from '../../shared/workspaceHelpers.js';
 
 const SMTP_SECRET_ENTRY_NAME = '__workspace_smtp_credentials__';
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function sanitizeSmtpErrorMessage(
+  err: unknown,
+  config?: Pick<SmtpConfig, 'username' | 'password'>
+): string {
+  let message = err instanceof Error ? err.message : 'SMTP communication error';
+  const sensitiveValues = new Set<string>();
+
+  const password = config?.password?.trim();
+  if (password) {
+    sensitiveValues.add(password);
+    sensitiveValues.add(Buffer.from(password, 'utf8').toString('base64'));
+    const username = config?.username?.trim();
+    if (username) {
+      sensitiveValues.add(Buffer.from(`\u0000${username}\u0000${password}`, 'utf8').toString('base64'));
+    }
+  }
+
+  for (const secret of sensitiveValues) {
+    if (secret.length > 0 && message.includes(secret)) {
+      message = message.split(secret).join('[REDACTED]');
+    }
+  }
+
+  return message;
+}
+
+/**
+ * Resolves the dedicated system SMTP transport configured exclusively via
+ * server-side environment variables and Docker Secrets (`SYSTEM_SMTP_*`).
+ * Never reads or falls back to any tenant or workspace SMTP configuration.
+ */
+export function resolveSystemSmtpConfig(env: AppEnv): SmtpConfig | null {
+  const host = env.SYSTEM_SMTP_HOST?.trim();
+  const senderEmail = env.SYSTEM_SMTP_SENDER_EMAIL?.trim().toLowerCase();
+  if (!host || !senderEmail) {
+    return null;
+  }
+
+  const username = env.SYSTEM_SMTP_USERNAME?.trim();
+  const password = env.SYSTEM_SMTP_PASSWORD?.trim();
+  const senderName = env.SYSTEM_SMTP_SENDER_NAME?.trim() || 'SubVault';
+
+  return {
+    host,
+    port: env.SYSTEM_SMTP_PORT,
+    encryption: env.SYSTEM_SMTP_ENCRYPTION,
+    username: username || undefined,
+    password: password || undefined,
+    senderName,
+    senderEmail,
+  };
+}
+
+/**
+ * Enforces fail-closed tenant and organization isolation before any workspace SMTP
+ * configuration or encrypted credential is read, updated, or decrypted.
+ */
+export async function assertAuthorizedWorkspaceSmtpAccess(
+  db: SubVaultDb,
+  workspaceId: string,
+  actorUserId: string,
+  options: { requireManagePermission?: boolean } = {}
+): Promise<void> {
+  if (!UUID_REGEX.test(workspaceId) || !UUID_REGEX.test(actorUserId)) {
+    throw forbidden('You do not have access to this workspace.');
+  }
+
+  const [record] = await db
+    .select({
+      workspaceId: workspaces.id,
+      workspaceType: workspaces.type,
+      workspaceArchivedAt: workspaces.archivedAt,
+      workspaceOrganizationId: workspaces.organizationId,
+      role: workspaceMembers.role,
+      userIsActive: users.isActive,
+      userSuspendedAt: users.suspendedAt,
+      userOrganizationId: users.organizationId,
+      userPlatformRole: users.platformRole,
+    })
+    .from(workspaceMembers)
+    .innerJoin(workspaces, eq(workspaceMembers.workspaceId, workspaces.id))
+    .innerJoin(users, eq(workspaceMembers.userId, users.id))
+    .where(
+      and(
+        eq(workspaceMembers.workspaceId, workspaceId),
+        eq(workspaceMembers.userId, actorUserId)
+      )
+    )
+    .limit(1);
+
+  if (!record) {
+    throw forbidden('You do not have access to this workspace.');
+  }
+
+  if (!record.userIsActive || record.userSuspendedAt !== null) {
+    throw forbidden('Account is inactive or suspended.');
+  }
+
+  if (record.workspaceArchivedAt !== null) {
+    throw new AppError({
+      statusCode: 403,
+      code: 'WORKSPACE_ARCHIVED',
+      message: 'This workspace is archived and cannot use SMTP settings.',
+    });
+  }
+
+  if (
+    options.requireManagePermission &&
+    !hasPermission(record.role as WorkspaceRole, 'workspace:manage_settings')
+  ) {
+    throw forbidden('Missing required workspace permission: workspace:manage_settings');
+  }
+
+  // Organization Isolation Policy:
+  // Users assigned to an organization may ONLY access SMTP in workspaces belonging
+  // to that same active organization (never personal workspaces or other organizations).
+  if (record.userOrganizationId !== null) {
+    if (record.workspaceOrganizationId === null) {
+      throw new AppError({
+        statusCode: 403,
+        code: 'ORGANIZATION_WORKSPACE_REQUIRED',
+        message:
+          'Users assigned to an organization may only use SMTP in workspaces belonging to their active organization.',
+      });
+    }
+
+    if (record.userOrganizationId !== record.workspaceOrganizationId) {
+      throw forbidden('Cross-organization workspace SMTP access is prohibited.');
+    }
+
+    const [org] = await db
+      .select({
+        id: organizations.id,
+        status: organizations.status,
+        suspendedAt: organizations.suspendedAt,
+      })
+      .from(organizations)
+      .where(eq(organizations.id, record.workspaceOrganizationId))
+      .limit(1);
+
+    if (!org || org.status !== 'active' || org.suspendedAt !== null) {
+      throw new AppError({
+        statusCode: 403,
+        code: 'ORGANIZATION_INACTIVE',
+        message: 'Organization is inactive or suspended.',
+      });
+    }
+    return;
+  }
+
+  // User is not assigned to an organization (standalone personal user or unassigned Platform Super Admin)
+  if (record.workspaceOrganizationId !== null) {
+    if (record.userPlatformRole !== 'super_admin') {
+      throw forbidden('Cross-organization workspace SMTP access is prohibited.');
+    }
+
+    const [org] = await db
+      .select({
+        id: organizations.id,
+        status: organizations.status,
+        suspendedAt: organizations.suspendedAt,
+      })
+      .from(organizations)
+      .where(eq(organizations.id, record.workspaceOrganizationId))
+      .limit(1);
+
+    if (!org || org.status !== 'active' || org.suspendedAt !== null) {
+      throw new AppError({
+        statusCode: 403,
+        code: 'ORGANIZATION_INACTIVE',
+        message: 'Organization is inactive or suspended.',
+      });
+    }
+    return;
+  }
+
+  if (record.workspaceType === 'company') {
+    throw new AppError({
+      statusCode: 403,
+      code: 'ORGANIZATION_REQUIRED',
+      message: 'Company workspace must belong to an active organization to use SMTP.',
+    });
+  }
+}
 
 export interface SmtpSettingsDto {
   configured: boolean;
@@ -163,8 +353,13 @@ async function decryptSecretForChannelTx(
 
 export async function getWorkspaceSmtpSettings(
   db: SubVaultDb,
-  workspaceId: string
+  workspaceId: string,
+  actorUserId: string
 ): Promise<SmtpSettingsDto> {
+  await assertAuthorizedWorkspaceSmtpAccess(db, workspaceId, actorUserId, {
+    requireManagePermission: true,
+  });
+
   return withWorkspaceTx(db, workspaceId, async (tx) => {
     const channel = await findWorkspaceEmailChannelTx(tx, workspaceId);
     if (!channel) {
@@ -206,6 +401,10 @@ export async function upsertWorkspaceSmtpSettings(
   input: UpsertSmtpSettingsInput,
   meta: RequestMeta
 ): Promise<SmtpSettingsDto> {
+  await assertAuthorizedWorkspaceSmtpAccess(db, workspaceId, actorUserId, {
+    requireManagePermission: true,
+  });
+
   return withWorkspaceTx(db, workspaceId, async (tx) => {
     const existingChannel = await findWorkspaceEmailChannelTx(tx, workspaceId);
     let configSecretId = existingChannel?.configSecretId ?? null;
@@ -397,6 +596,10 @@ export async function testWorkspaceSmtpSettings(
   input: TestSmtpSettingsInput,
   meta: RequestMeta
 ) {
+  await assertAuthorizedWorkspaceSmtpAccess(db, workspaceId, actorUserId, {
+    requireManagePermission: true,
+  });
+
   const resolvedConfig = await withWorkspaceTx(db, workspaceId, async (tx) => {
     const existingChannel = await findWorkspaceEmailChannelTx(tx, workspaceId);
     const savedParsed = parseRoutingConfig(existingChannel?.routingConfig);
@@ -416,8 +619,24 @@ export async function testWorkspaceSmtpSettings(
       );
     }
 
-    let password = draft?.password?.trim();
-    if (!password && existingChannel?.configSecretId) {
+    const draftPassword = draft?.password?.trim() ?? '';
+    const draftChangesAuthTarget = Boolean(
+      draft &&
+        (host.toLowerCase() !== savedParsed.host.trim().toLowerCase() ||
+          port !== savedParsed.port ||
+          encryption !== savedParsed.encryption ||
+          username !== savedParsed.username.trim())
+    );
+
+    if (draftChangesAuthTarget && !draftPassword && existingChannel?.configSecretId) {
+      throw badRequest(
+        'SMTP_PASSWORD_REQUIRED_FOR_DRAFT_CHANGE',
+        'Saved SMTP credentials cannot be reused when host, port, encryption, or username is modified. Provide an explicit password for the new destination.'
+      );
+    }
+
+    let password: string | undefined = draftPassword || undefined;
+    if (!password && !draftChangesAuthTarget && existingChannel?.configSecretId) {
       password = await decryptSecretForChannelTx(
         tx,
         workspaceId,
@@ -501,82 +720,54 @@ export async function testWorkspaceSmtpSettings(
     };
   } catch (err) {
     if (err instanceof AppError) throw err;
-    const rawMsg = err instanceof Error ? err.message : 'SMTP communication error';
-    throw badRequest('SMTP_CONNECTION_FAILED', `SMTP operation failed: ${rawMsg}`);
+    const safeMsg = sanitizeSmtpErrorMessage(err, resolvedConfig);
+    throw badRequest('SMTP_CONNECTION_FAILED', `SMTP operation failed: ${safeMsg}`);
   }
 }
 
 /**
- * Resolves an active, enabled SMTP configuration for transactional emails
- * (such as 6-digit email verification codes and password recovery links).
- * Evaluates workspace channels inside `withWorkspaceTx` to satisfy PostgreSQL RLS policies.
+ * Resolves an enabled SMTP configuration strictly for a single, explicitly authorized workspace.
+ * Verifies active workspace membership and active organization ownership BEFORE entering
+ * `withWorkspaceTx` or decrypting credentials. Never scans or falls back to other workspaces.
  */
-export async function resolveActiveSmtpConfigForUser(
+export async function resolveAuthorizedWorkspaceSmtpConfig(
   db: SubVaultDb,
   env: AppEnv,
-  userId: string,
-  preferredWorkspaceId?: string | null
+  workspaceId: string,
+  actorUserId: string
 ): Promise<{ workspaceId: string; config: SmtpConfig } | null> {
-  const memberRows = await db
-    .select({ workspaceId: workspaceMembers.workspaceId })
-    .from(workspaceMembers)
-    .where(eq(workspaceMembers.userId, userId));
+  await assertAuthorizedWorkspaceSmtpAccess(db, workspaceId, actorUserId, {
+    requireManagePermission: false,
+  });
 
-  const allWorkspaceRows = await db
-    .select({ workspaceId: workspaces.id })
-    .from(workspaces)
-    .where(isNull(workspaces.archivedAt));
+  return withWorkspaceTx(db, workspaceId, async (tx) => {
+    const channel = await findWorkspaceEmailChannelTx(tx, workspaceId);
+    if (!channel || !channel.isEnabled) return null;
 
-  const orderedWorkspaceIds: string[] = [];
-  const seen = new Set<string>();
+    const parsed = parseRoutingConfig(channel.routingConfig);
+    if (!parsed.host || !parsed.senderEmail) return null;
 
-  const pushCandidate = (id: string | null | undefined) => {
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      orderedWorkspaceIds.push(id);
+    let password: string | undefined;
+    if (channel.configSecretId) {
+      password = await decryptSecretForChannelTx(
+        tx,
+        workspaceId,
+        channel.configSecretId,
+        env.VAULT_KEK
+      );
     }
-  };
 
-  pushCandidate(preferredWorkspaceId);
-  for (const m of memberRows) pushCandidate(m.workspaceId);
-  for (const w of allWorkspaceRows) pushCandidate(w.workspaceId);
-
-  for (const wsId of orderedWorkspaceIds) {
-    const resolved = await withWorkspaceTx(db, wsId, async (tx) => {
-      const channel = await findWorkspaceEmailChannelTx(tx, wsId);
-      if (!channel || !channel.isEnabled) return null;
-
-      const parsed = parseRoutingConfig(channel.routingConfig);
-      if (!parsed.host || !parsed.senderEmail) return null;
-
-      let password: string | undefined;
-      if (channel.configSecretId) {
-        password = await decryptSecretForChannelTx(
-          tx,
-          wsId,
-          channel.configSecretId,
-          env.VAULT_KEK
-        );
-      }
-
-      return {
-        workspaceId: wsId,
-        config: {
-          host: parsed.host,
-          port: parsed.port,
-          encryption: parsed.encryption,
-          username: parsed.username || undefined,
-          password: password || undefined,
-          senderName: parsed.senderName || 'SubVault',
-          senderEmail: parsed.senderEmail,
-        } satisfies SmtpConfig,
-      };
-    });
-
-    if (resolved) {
-      return resolved;
-    }
-  }
-
-  return null;
+    return {
+      workspaceId,
+      config: {
+        host: parsed.host,
+        port: parsed.port,
+        encryption: parsed.encryption,
+        username: parsed.username || undefined,
+        password: password || undefined,
+        senderName: parsed.senderName || 'SubVault',
+        senderEmail: parsed.senderEmail,
+      } satisfies SmtpConfig,
+    };
+  });
 }
