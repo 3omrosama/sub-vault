@@ -4,17 +4,23 @@ import {
   Ban,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Copy,
   Globe,
+  KeyRound,
   Link2,
   Loader2,
   Mail,
   Pencil,
+  Plus,
+  RotateCcw,
   Search,
   Shield,
   ShieldCheck,
+  Trash2,
   UserCheck,
   UserPlus,
   Users,
@@ -32,6 +38,7 @@ import {
   InvitationLifecycleStatus,
   PaginationMeta,
   PlatformRole,
+  WorkspaceRole,
 } from '../../types/subvault';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 
@@ -43,9 +50,15 @@ const WORKSPACE_ROLE_OPTIONS: { value: InvitableWorkspaceRole; label: string; la
   { value: 'viewer', label: 'Viewer', labelAr: 'مشاهد' },
 ];
 
-const WORKSPACE_ROLE_SUMMARY: Record<InvitableWorkspaceRole, string> = {
+const ALL_WORKSPACE_ROLE_OPTIONS: { value: WorkspaceRole; label: string; labelAr: string }[] = [
+  { value: 'owner', label: 'Owner', labelAr: 'مالك' },
+  ...WORKSPACE_ROLE_OPTIONS,
+];
+
+const WORKSPACE_ROLE_SUMMARY: Record<WorkspaceRole, string> = {
+  owner: 'Full control over workspace, members, billing, secrets, KEK rotation, and deletion',
   admin: 'Manage workspace members, settings, catalog, subscriptions, finance, and notifications',
-  editor: 'Create and manage subscriptions, assets, and catalog items',
+  editor: 'Standard operational permissions (same 8 permissions as Member under baseline policy)',
   finance: 'View subscriptions and manage financial records and reports',
   member: 'Create and update subscriptions, assets, and catalog entries',
   viewer: 'Read-only access to workspace subscriptions and reports',
@@ -101,6 +114,9 @@ export const UsersManagementSection: React.FC = () => {
   const [inviteStatusFilter, setInviteStatusFilter] = useState<'all' | InvitationLifecycleStatus>('all');
   const [invitePage, setInvitePage] = useState(1);
   const [workspaceOptions, setWorkspaceOptions] = useState<AdminWorkspaceOptionDto[]>([]);
+  const [rolePermissionsMatrix, setRolePermissionsMatrix] = useState<
+    Record<WorkspaceRole, string[]> | null
+  >(null);
 
   // Feedback banner
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -125,17 +141,25 @@ export const UsersManagementSection: React.FC = () => {
   const [inviteSubmitting, setInviteSubmitting] = useState(false);
   const [inviteModalError, setInviteModalError] = useState('');
 
-  // Edit User Modal
+  // Edit User Modal (profile + platform role + workspace roles + role-derived permission inspection)
   const [editingUser, setEditingUser] = useState<AdminUserDto | null>(null);
   const [editFullName, setEditFullName] = useState('');
   const [editPlatformRole, setEditPlatformRole] = useState<PlatformRole>('user');
+  const [editMemberships, setEditMemberships] = useState<Record<string, WorkspaceRole>>({});
+  const [removedWorkspaceIds, setRemovedWorkspaceIds] = useState<Set<string>>(new Set());
+  const [expandedPermissionWsId, setExpandedPermissionWsId] = useState<string | null>(null);
+  const [addWorkspaceId, setAddWorkspaceId] = useState('');
+  const [addWorkspaceRole, setAddWorkspaceRole] = useState<WorkspaceRole>('member');
   const [editSaving, setEditSaving] = useState(false);
   const [editModalError, setEditModalError] = useState('');
 
   // Confirmation dialogs
   const [confirmDeactivateUser, setConfirmDeactivateUser] = useState<AdminUserDto | null>(null);
   const [confirmRevokeInvite, setConfirmRevokeInvite] = useState<AdminInvitationDto | null>(null);
-  const [confirmDemoteSave, setConfirmDemoteSave] = useState(false);
+  const [confirmPrivilegeChange, setConfirmPrivilegeChange] = useState<{
+    title: string;
+    body: string;
+  } | null>(null);
 
   const showBanner = (type: 'success' | 'error', text: string) => {
     setBanner({ type, text });
@@ -155,8 +179,9 @@ export const UsersManagementSection: React.FC = () => {
 
   const loadWorkspaces = useCallback(async () => {
     try {
-      const list = await subVaultRepository.listAdminWorkspaces();
-      setWorkspaceOptions(list);
+      const res = await subVaultRepository.listAdminWorkspacesWithRbac();
+      setWorkspaceOptions(res.items);
+      setRolePermissionsMatrix(res.rolePermissions);
     } catch {
       // Non-critical lookup
     }
@@ -247,29 +272,89 @@ export const UsersManagementSection: React.FC = () => {
   };
 
   const openEditUser = (u: AdminUserDto) => {
+    const initialMemberships: Record<string, WorkspaceRole> = {};
+    for (const ws of u.workspaces) {
+      initialMemberships[ws.workspaceId] = ws.role;
+    }
     setEditingUser(u);
     setEditFullName(u.fullName);
     setEditPlatformRole(u.platformRole);
+    setEditMemberships(initialMemberships);
+    setRemovedWorkspaceIds(new Set());
+    setExpandedPermissionWsId(null);
+    setAddWorkspaceId('');
+    setAddWorkspaceRole('member');
     setEditModalError('');
+    setConfirmPrivilegeChange(null);
+  };
+
+  const buildEditUserPayload = () => {
+    if (!editingUser) return null;
+    const origMap = new Map(editingUser.workspaces.map((w) => [w.workspaceId, w.role]));
+    const workspaceMemberships: Array<{ workspaceId: string; role: WorkspaceRole }> = [];
+    const removeIds: string[] = [];
+
+    for (const wsId of removedWorkspaceIds) {
+      if (origMap.has(wsId)) {
+        removeIds.push(wsId);
+      }
+    }
+
+    for (const [wsId, role] of Object.entries(editMemberships)) {
+      if (removedWorkspaceIds.has(wsId)) continue;
+      const prevRole = origMap.get(wsId);
+      if (!prevRole || prevRole !== role) {
+        workspaceMemberships.push({ workspaceId: wsId, role });
+      }
+    }
+
+    const payload: {
+      fullName?: string;
+      platformRole?: PlatformRole;
+      workspaceMemberships?: Array<{ workspaceId: string; role: WorkspaceRole }>;
+      removeWorkspaceIds?: string[];
+    } = {};
+
+    if (editFullName.trim() !== editingUser.fullName) {
+      payload.fullName = editFullName.trim();
+    }
+    if (editPlatformRole !== editingUser.platformRole) {
+      payload.platformRole = editPlatformRole;
+    }
+    if (workspaceMemberships.length > 0) {
+      payload.workspaceMemberships = workspaceMemberships;
+    }
+    if (removeIds.length > 0) {
+      payload.removeWorkspaceIds = removeIds;
+    }
+
+    return payload;
   };
 
   const commitEditUser = async () => {
     if (!editingUser) return;
+    const payload = buildEditUserPayload();
+    if (!payload || Object.keys(payload).length === 0) {
+      setEditingUser(null);
+      setConfirmPrivilegeChange(null);
+      return;
+    }
+
     setEditSaving(true);
     setEditModalError('');
     try {
-      await subVaultRepository.updateAdminUser(editingUser.id, {
-        fullName: editFullName.trim(),
-        platformRole: editPlatformRole,
-      });
+      await subVaultRepository.updateAdminUser(editingUser.id, payload);
       setEditingUser(null);
-      setConfirmDemoteSave(false);
+      setConfirmPrivilegeChange(null);
       await loadUsers();
       showBanner(
         'success',
-        lang === 'ar' ? 'تم تحديث بيانات المستخدم بنجاح.' : 'User account updated successfully.'
+        lang === 'ar'
+          ? 'تم تحديث بيانات المستخدم وصلاحيات المساحات بنجاح.'
+          : 'User account and workspace access updated successfully.'
       );
     } catch (err) {
+      setConfirmPrivilegeChange(null);
       setEditModalError(err instanceof Error ? err.message : 'Failed to update user.');
     } finally {
       setEditSaving(false);
@@ -280,14 +365,98 @@ export const UsersManagementSection: React.FC = () => {
     e.preventDefault();
     if (!editingUser) return;
     if (editFullName.trim().length < 2) {
-      setEditModalError(lang === 'ar' ? 'الاسم الكامل قصير جدًا.' : 'Full name must be at least 2 characters.');
+      setEditModalError(
+        lang === 'ar' ? 'الاسم الكامل قصير جدًا.' : 'Full name must be at least 2 characters.'
+      );
       return;
     }
-    if (editingUser.platformRole === 'super_admin' && editPlatformRole === 'user') {
-      setConfirmDemoteSave(true);
+
+    const isDemotingSuperAdmin =
+      editingUser.platformRole === 'super_admin' && editPlatformRole === 'user';
+    const ownerImpactNames = editingUser.workspaces
+      .filter((ws) => {
+        if (ws.role !== 'owner') return false;
+        if (removedWorkspaceIds.has(ws.workspaceId)) return true;
+        return editMemberships[ws.workspaceId] !== 'owner';
+      })
+      .map((ws) => ws.workspaceName);
+
+    if (isDemotingSuperAdmin || ownerImpactNames.length > 0) {
+      const title = isDemotingSuperAdmin
+        ? lang === 'ar'
+          ? 'تأكيد خفض الصلاحيات الحساسة'
+          : 'Confirm Privilege Downgrade'
+        : lang === 'ar'
+          ? 'تأكيد تعديل ملكية مساحة العمل'
+          : 'Confirm Workspace Owner Change';
+
+      const parts: string[] = [];
+      if (isDemotingSuperAdmin) {
+        parts.push(
+          lang === 'ar'
+            ? `سيتم إزالة صلاحيات المشرف العام من ${editingUser.email}.`
+            : `${editingUser.email} will lose platform-wide Super Administrator privileges.`
+        );
+      }
+      if (ownerImpactNames.length > 0) {
+        parts.push(
+          lang === 'ar'
+            ? `سيتم تغيير أو إزالة دور المالك في: ${ownerImpactNames.join('، ')}.`
+            : `Workspace owner access will be removed or downgraded for: ${ownerImpactNames.join(', ')}.`
+        );
+      }
+
+      setConfirmPrivilegeChange({
+        title,
+        body: parts.join(' '),
+      });
       return;
     }
+
     await commitEditUser();
+  };
+
+  const handleStageAddWorkspace = () => {
+    if (!addWorkspaceId) return;
+    setEditMemberships((prev) => ({
+      ...prev,
+      [addWorkspaceId]: addWorkspaceRole,
+    }));
+    setRemovedWorkspaceIds((prev) => {
+      const next = new Set(prev);
+      next.delete(addWorkspaceId);
+      return next;
+    });
+    setAddWorkspaceId('');
+    setAddWorkspaceRole('member');
+  };
+
+  const handleStageRemoveWorkspace = (workspaceId: string) => {
+    setRemovedWorkspaceIds((prev) => {
+      const next = new Set(prev);
+      next.add(workspaceId);
+      return next;
+    });
+    if (editingUser && !editingUser.workspaces.some((w) => w.workspaceId === workspaceId)) {
+      setEditMemberships((prev) => {
+        const copy = { ...prev };
+        delete copy[workspaceId];
+        return copy;
+      });
+      setRemovedWorkspaceIds((prev) => {
+        const next = new Set(prev);
+        next.delete(workspaceId);
+        return next;
+      });
+    }
+  };
+
+  const handleUndoRemoveWorkspace = (workspaceId: string) => {
+    setRemovedWorkspaceIds((prev) => {
+      const next = new Set(prev);
+      next.delete(workspaceId);
+      return next;
+    });
   };
 
   const handleToggleUserStatus = async (target: AdminUserDto) => {
@@ -1155,10 +1324,10 @@ export const UsersManagementSection: React.FC = () => {
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] p-6 shadow-2xl">
+          <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] p-6 shadow-2xl">
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-zinc-100 dark:border-white/[0.06]">
               <h3 className="text-base font-semibold text-zinc-900 dark:text-white">
-                {lang === 'ar' ? 'تعديل حساب المستخدم' : 'Edit User Account'}
+                {lang === 'ar' ? 'تعديل حساب المستخدم والصلاحيات' : 'Edit User Account & Access'}
               </h3>
               <button
                 type="button"
@@ -1177,12 +1346,30 @@ export const UsersManagementSection: React.FC = () => {
             )}
 
             <form onSubmit={handleEditUserSubmit} className="mt-4 space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">
-                  {lang === 'ar' ? 'البريد الإلكتروني' : 'Email'}
-                </label>
-                <div className="rounded-xl border border-zinc-200/80 dark:border-white/[0.06] bg-zinc-100/70 dark:bg-white/[0.03] px-3 py-2 font-mono text-xs text-zinc-600 dark:text-zinc-300">
-                  {editingUser.email}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">
+                    {lang === 'ar' ? 'البريد الإلكتروني' : 'Email'}
+                  </label>
+                  <div className="rounded-xl border border-zinc-200/80 dark:border-white/[0.06] bg-zinc-100/70 dark:bg-white/[0.03] px-3 py-2 font-mono text-xs text-zinc-600 dark:text-zinc-300 truncate">
+                    {editingUser.email}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">
+                    {lang === 'ar' ? 'صلاحية النظام' : 'Platform Role'}
+                  </label>
+                  <select
+                    value={editPlatformRole}
+                    onChange={(e) => setEditPlatformRole(e.target.value as PlatformRole)}
+                    className={inputClass}
+                  >
+                    <option value="user">{lang === 'ar' ? 'مستخدم قياسي' : 'Standard User'}</option>
+                    <option value="super_admin">
+                      {lang === 'ar' ? 'مشرف عام (Super Admin)' : 'Super Administrator'}
+                    </option>
+                  </select>
                 </div>
               </div>
 
@@ -1199,22 +1386,6 @@ export const UsersManagementSection: React.FC = () => {
                   onChange={(e) => setEditFullName(e.target.value)}
                   className={inputClass}
                 />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1.5">
-                  {lang === 'ar' ? 'صلاحية النظام' : 'Platform Role'}
-                </label>
-                <select
-                  value={editPlatformRole}
-                  onChange={(e) => setEditPlatformRole(e.target.value as PlatformRole)}
-                  className={inputClass}
-                >
-                  <option value="user">{lang === 'ar' ? 'مستخدم قياسي' : 'Standard User'}</option>
-                  <option value="super_admin">
-                    {lang === 'ar' ? 'مشرف عام (Super Admin)' : 'Super Administrator'}
-                  </option>
-                </select>
                 <p className="mt-1 text-[11px] text-zinc-400">
                   {lang === 'ar'
                     ? 'يحمي النظام آخر مشرف عام نشط من خفض الصلاحية أو التعطيل.'
@@ -1222,21 +1393,214 @@ export const UsersManagementSection: React.FC = () => {
                 </p>
               </div>
 
-              {editingUser.workspaces.length > 0 && (
-                <div>
-                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1.5">
-                    {lang === 'ar' ? 'مساحات العمل المرتبطة' : 'Workspace Memberships'}
-                  </label>
-                  <ul className="space-y-1 rounded-xl border border-zinc-200/80 dark:border-white/[0.06] bg-zinc-50/70 dark:bg-white/[0.02] p-2.5 text-xs">
-                    {editingUser.workspaces.map((ws) => (
-                      <li key={ws.workspaceId} className="flex items-center justify-between">
-                        <span className="text-zinc-800 dark:text-zinc-200 truncate">{ws.workspaceName}</span>
-                        <span className="font-mono text-[11px] text-zinc-500 capitalize">{ws.role}</span>
-                      </li>
-                    ))}
-                  </ul>
+              {/* Workspace Roles & Role-Derived Permissions */}
+              <div className="space-y-2.5 pt-2 border-t border-zinc-100 dark:border-white/[0.06]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <KeyRound className="h-3.5 w-3.5 text-[#8B5CF6]" />
+                    <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                      {lang === 'ar'
+                        ? 'أدوار مساحات العمل والصلاحيات المشتقة'
+                        : 'Workspace Roles & Derived Permissions'}
+                    </span>
+                  </div>
                 </div>
-              )}
+                <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  {lang === 'ar'
+                    ? 'تُشتق الصلاحيات تلقائيًا وبشكل صارم من دور مساحة العمل (RBAC مشتق من الدور دون تجاوزات فردية). يتمتع المحرر والعضو بنفس الصلاحيات التشغيلية الـ 8.'
+                    : 'Permissions are strictly derived from the assigned workspace role on the server (no per-user overrides). Editor and Member share the 8-permission baseline.'}
+                </p>
+
+                <div className="space-y-2">
+                  {Object.keys(editMemberships).length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-zinc-200 dark:border-white/10 px-3 py-3 text-center text-[11px] text-zinc-500 dark:text-zinc-400">
+                      {lang === 'ar'
+                        ? 'لا توجد عضويات مساحات عمل نشطة لهذا المستخدم.'
+                        : 'No active workspace memberships assigned.'}
+                    </div>
+                  ) : (
+                    Object.entries(editMemberships).map(([wsId, role]) => {
+                      const existingMeta = editingUser.workspaces.find(
+                        (w) => w.workspaceId === wsId
+                      );
+                      const wsOption = workspaceOptions.find((w) => w.id === wsId);
+                      const wsName = existingMeta?.workspaceName ?? wsOption?.name ?? wsId;
+                      const wsType = existingMeta?.workspaceType ?? wsOption?.type ?? 'company';
+                      const isRemoved = removedWorkspaceIds.has(wsId);
+                      const isExpanded = expandedPermissionWsId === wsId;
+                      const permsForRole =
+                        rolePermissionsMatrix?.[role] ?? existingMeta?.permissions ?? [];
+
+                      return (
+                        <div
+                          key={wsId}
+                          className={`rounded-xl border p-3 transition-colors ${
+                            isRemoved
+                              ? 'border-red-500/30 bg-red-500/[0.04]'
+                              : 'border-zinc-200/80 dark:border-white/[0.08] bg-zinc-50/70 dark:bg-white/[0.02]'
+                          }`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`text-xs font-medium truncate ${
+                                    isRemoved
+                                      ? 'line-through text-zinc-400'
+                                      : 'text-zinc-900 dark:text-white'
+                                  }`}
+                                >
+                                  {wsName}
+                                </span>
+                                <span className="text-[10px] uppercase tracking-wider text-zinc-400 font-mono">
+                                  {wsType}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                {isRemoved
+                                  ? lang === 'ar'
+                                    ? 'مجدول للإزالة عند الحفظ'
+                                    : 'Marked for removal on save'
+                                  : WORKSPACE_ROLE_SUMMARY[role]}
+                              </p>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {!isRemoved && (
+                                <select
+                                  aria-label={`Role for ${wsName}`}
+                                  value={role}
+                                  onChange={(e) =>
+                                    setEditMemberships((prev) => ({
+                                      ...prev,
+                                      [wsId]: e.target.value as WorkspaceRole,
+                                    }))
+                                  }
+                                  className="rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1B1B21] px-2.5 py-1.5 text-xs text-zinc-900 dark:text-white focus:border-[#8B5CF6] focus:outline-none"
+                                >
+                                  {ALL_WORKSPACE_ROLE_OPTIONS.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {lang === 'ar' ? opt.labelAr : opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedPermissionWsId(isExpanded ? null : wsId)
+                                }
+                                className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-200 dark:border-white/10 px-2 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/5"
+                                title="Inspect role-derived permissions"
+                              >
+                                <span className="font-mono tabular-nums">{permsForRole.length}</span>
+                                {isExpanded ? (
+                                  <ChevronUp className="h-3 w-3" />
+                                ) : (
+                                  <ChevronDown className="h-3 w-3" />
+                                )}
+                              </button>
+
+                              {isRemoved ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleUndoRemoveWorkspace(wsId)}
+                                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-200 dark:border-white/10 px-2 text-[11px] text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/5"
+                                  title="Undo removal"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleStageRemoveWorkspace(wsId)}
+                                  className="inline-flex h-7 items-center justify-center rounded-lg border border-red-500/25 px-2 text-red-600 dark:text-red-400 hover:bg-red-500/10"
+                                  aria-label={`Remove from ${wsName}`}
+                                  title="Remove workspace access"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {isExpanded && !isRemoved && (
+                            <div className="mt-2.5 border-t border-zinc-200/70 dark:border-white/[0.06] pt-2">
+                              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                {lang === 'ar'
+                                  ? `الصلاحيات الفعلية لدور ${role}`
+                                  : `Effective Permissions (${role})`}
+                              </div>
+                              <div className="grid grid-cols-2 gap-1 font-mono text-[10px] text-zinc-600 dark:text-zinc-300">
+                                {permsForRole.map((perm) => (
+                                  <div key={perm} className="flex items-center gap-1 truncate">
+                                    <Check className="h-2.5 w-2.5 shrink-0 text-emerald-500" />
+                                    <span className="truncate">{perm}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Add Workspace Membership Row */}
+                {(() => {
+                  const availableWorkspaces = workspaceOptions.filter(
+                    (ws) => !(ws.id in editMemberships) || removedWorkspaceIds.has(ws.id)
+                  );
+                  if (availableWorkspaces.length === 0) return null;
+                  return (
+                    <div className="rounded-xl border border-dashed border-zinc-200 dark:border-white/10 bg-zinc-50/40 dark:bg-white/[0.01] p-2.5">
+                      <div className="mb-1.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+                        {lang === 'ar' ? 'إضافة إلى مساحة عمل' : 'Assign Additional Workspace'}
+                      </div>
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                        <select
+                          aria-label="Select workspace to add"
+                          value={addWorkspaceId}
+                          onChange={(e) => setAddWorkspaceId(e.target.value)}
+                          className={`${inputClass} flex-1`}
+                        >
+                          <option value="">
+                            {lang === 'ar' ? 'اختر مساحة عمل...' : 'Select workspace...'}
+                          </option>
+                          {availableWorkspaces.map((ws) => (
+                            <option key={ws.id} value={ws.id}>
+                              {ws.name} ({ws.type})
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          aria-label="Select role for added workspace"
+                          value={addWorkspaceRole}
+                          onChange={(e) => setAddWorkspaceRole(e.target.value as WorkspaceRole)}
+                          className="rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#1B1B21] px-2.5 py-2 text-xs text-zinc-900 dark:text-white focus:border-[#8B5CF6] focus:outline-none sm:w-32"
+                        >
+                          {ALL_WORKSPACE_ROLE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {lang === 'ar' ? opt.labelAr : opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!addWorkspaceId}
+                          onClick={handleStageAddWorkspace}
+                          className="inline-flex h-8 items-center justify-center gap-1 rounded-xl border border-[#8B5CF6]/40 bg-[#8B5CF6]/10 px-3 text-xs font-medium text-[#7C3AED] dark:text-[#A78BFA] hover:bg-[#8B5CF6]/20 disabled:opacity-40 whitespace-nowrap"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>{lang === 'ar' ? 'إضافة' : 'Add'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-100 dark:border-white/[0.06]">
                 <button
@@ -1328,18 +1692,12 @@ export const UsersManagementSection: React.FC = () => {
       />
 
       <ConfirmDialog
-        open={confirmDemoteSave}
-        title={lang === 'ar' ? 'خفض صلاحية المشرف العام؟' : 'Demote Super Administrator?'}
-        body={
-          editingUser
-            ? lang === 'ar'
-              ? `سيتم إزالة صلاحيات المشرف العام من ${editingUser.email} وتحويله إلى مستخدم قياسي.`
-              : `${editingUser.email} will lose platform-wide Super Administrator privileges.`
-            : ''
-        }
-        confirmLabel={lang === 'ar' ? 'تأكيد خفض الصلاحية' : 'Confirm Demotion'}
+        open={confirmPrivilegeChange !== null}
+        title={confirmPrivilegeChange?.title ?? ''}
+        body={confirmPrivilegeChange?.body ?? ''}
+        confirmLabel={lang === 'ar' ? 'تأكيد التعديل' : 'Confirm Changes'}
         danger
-        onCancel={() => setConfirmDemoteSave(false)}
+        onCancel={() => setConfirmPrivilegeChange(null)}
         onConfirm={() => void commitEditUser()}
       />
     </div>

@@ -1109,10 +1109,20 @@ describe('P0 Security Fix 1 — Cross-Tenant SMTP Isolation (CRIT-01)', () => {
       const beforeCount = systemSmtpServer.messages.length;
       const forgedOrigin = 'https://evil-attacker.phishing.test';
 
-      const resetRes = await request(appWithSystemSmtp)
+      // Disallowed cross-origin requests are blocked immediately by CSRF middleware (403)
+      const csrfBlockedRes = await request(appWithSystemSmtp)
         .post('/api/v1/auth/forgot-password')
         .set('Origin', forgedOrigin)
         .set('Referer', `${forgedOrigin}/login`)
+        .send({ email: userA.email });
+      expect(csrfBlockedRes.status).toBe(403);
+
+      // Even if a request reaches the handler without Origin (or with spoofed Host/X-Forwarded-Host),
+      // the reset link is still constructed exclusively from PUBLIC_APP_URL.
+      const resetRes = await request(appWithSystemSmtp)
+        .post('/api/v1/auth/forgot-password')
+        .set('Host', 'evil-attacker.phishing.test')
+        .set('X-Forwarded-Host', 'evil-attacker.phishing.test')
         .send({ email: userA.email });
 
       expect(resetRes.status).toBe(200);
@@ -1179,7 +1189,8 @@ describe('P0 Security Fix 1 — Cross-Tenant SMTP Isolation (CRIT-01)', () => {
 
     const res = await request(appNoPublicUrl)
       .post('/api/v1/auth/forgot-password')
-      .set('Origin', 'https://attacker-should-be-ignored.test')
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('X-Forwarded-Host', 'attacker-should-be-ignored.test')
       .send({ email: userA.email });
 
     expect(res.status).toBe(200);

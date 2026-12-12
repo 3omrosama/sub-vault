@@ -11,11 +11,14 @@ import {
 } from '../../db/schema/index.js';
 import type { PlatformRole } from '../../middleware/auth.js';
 import {
+  getRolePermissions,
   INVITABLE_WORKSPACE_ROLES,
   isWorkspaceRole,
+  WORKSPACE_ROLES,
+  type Permission,
   type WorkspaceRole,
 } from '../../rbac/permissions.js';
-import { writePlatformAuditLog, type RequestMeta } from '../../shared/audit.js';
+import { writeAuditLog, writePlatformAuditLog, type RequestMeta } from '../../shared/audit.js';
 import { AppError, badRequest, conflict, forbidden, notFound } from '../../shared/errors.js';
 import { escapeHtml } from '../../shared/html.js';
 import { logger } from '../../shared/logger.js';
@@ -40,6 +43,18 @@ export interface AdminUserWorkspaceMembershipDto {
   workspaceName: string;
   workspaceType: 'personal' | 'company';
   role: WorkspaceRole;
+  permissions: Permission[];
+}
+
+export function getAdminRolePermissionMatrix(): Record<WorkspaceRole, Permission[]> {
+  return {
+    owner: getRolePermissions('owner'),
+    admin: getRolePermissions('admin'),
+    editor: getRolePermissions('editor'),
+    finance: getRolePermissions('finance'),
+    member: getRolePermissions('member'),
+    viewer: getRolePermissions('viewer'),
+  };
 }
 
 export interface AdminUserDto {
@@ -299,6 +314,7 @@ export async function listAdminUsers(
         workspaceName: row.workspaceName,
         workspaceType: row.workspaceType,
         role: row.role,
+        permissions: getRolePermissions(row.role),
       });
       membershipsByUser.set(row.userId, list);
     }
@@ -386,18 +402,27 @@ export async function getAdminUserDetail(db: SubVaultDb, userId: string): Promis
         workspaceName: m.workspaceName,
         workspaceType: m.workspaceType,
         role: m.role as WorkspaceRole,
+        permissions: getRolePermissions(m.role as WorkspaceRole),
       })),
   };
+}
+
+export interface AdminWorkspaceMembershipInput {
+  workspaceId: string;
+  role: WorkspaceRole;
 }
 
 export async function updateAdminUser(
   db: SubVaultDb,
   actorUserId: string,
+  actorSessionId: string,
   targetUserId: string,
   input: {
     fullName?: string;
     isActive?: boolean;
     platformRole?: PlatformRole;
+    workspaceMemberships?: AdminWorkspaceMembershipInput[];
+    removeWorkspaceIds?: string[];
     reason?: string;
   },
   meta: RequestMeta
@@ -405,6 +430,28 @@ export async function updateAdminUser(
   const [target] = await db.select().from(users).where(eq(users.id, targetUserId)).limit(1);
   if (!target) {
     throw notFound('USER_NOT_FOUND', 'User account not found.');
+  }
+
+  const workspaceUpserts = input.workspaceMemberships ?? [];
+  const removeWorkspaceIds = Array.from(new Set(input.removeWorkspaceIds ?? []));
+  const seenUpsertIds = new Set<string>();
+  for (const item of workspaceUpserts) {
+    if (!WORKSPACE_ROLES.includes(item.role)) {
+      throw badRequest('INVALID_WORKSPACE_ROLE', `Unrecognized workspace role "${item.role}".`);
+    }
+    if (seenUpsertIds.has(item.workspaceId)) {
+      throw badRequest(
+        'DUPLICATE_WORKSPACE_ASSIGNMENT',
+        'Each workspace may appear at most once in workspaceMemberships.'
+      );
+    }
+    seenUpsertIds.add(item.workspaceId);
+    if (removeWorkspaceIds.includes(item.workspaceId)) {
+      throw badRequest(
+        'CONFLICTING_WORKSPACE_UPDATES',
+        'A workspace cannot be updated and removed in the same request.'
+      );
+    }
   }
 
   const currentRole: PlatformRole = target.platformRole === 'super_admin' ? 'super_admin' : 'user';
@@ -453,6 +500,12 @@ export async function updateAdminUser(
 
   let revokedSessionsCount = 0;
   const now = new Date();
+  const workspaceChangesSummary: Array<{
+    workspaceId: string;
+    operation: 'added' | 'role_updated' | 'removed';
+    previousRole?: WorkspaceRole;
+    newRole?: WorkspaceRole;
+  }> = [];
 
   try {
     await db.transaction(async (tx) => {
@@ -468,11 +521,12 @@ export async function updateAdminUser(
           .where(eq(users.id, targetUserId));
       }
 
-      // 2. Apply platform role change via audited internal DB procedure (enforces advisory lock + last-SA guard)
+      // 2. Apply platform role change via audited internal DB procedure (enforces live session + advisory lock + last-SA guard)
       if (input.platformRole !== undefined && input.platformRole !== currentRole) {
         await tx.execute(
           sql`SELECT * FROM subvault_internal.admin_set_user_platform_role(
                 ${actorUserId}::uuid,
+                ${actorSessionId}::uuid,
                 ${targetUserId}::uuid,
                 ${input.platformRole},
                 ${meta.requestId},
@@ -496,7 +550,182 @@ export async function updateAdminUser(
         await tx.update(users).set(updates).where(eq(users.id, targetUserId));
       }
 
-      // 4. Immediately revoke all active sessions when deactivating an account
+      // 4. Apply workspace membership additions and role updates
+      for (const item of workspaceUpserts) {
+        const [ws] = await tx
+          .select({ id: workspaces.id, archivedAt: workspaces.archivedAt })
+          .from(workspaces)
+          .where(eq(workspaces.id, item.workspaceId))
+          .limit(1);
+
+        if (!ws || ws.archivedAt !== null) {
+          throw notFound('WORKSPACE_NOT_FOUND', 'Target workspace was not found or is archived.');
+        }
+
+        const [existingMembership] = await tx
+          .select()
+          .from(workspaceMembers)
+          .where(
+            and(
+              eq(workspaceMembers.workspaceId, item.workspaceId),
+              eq(workspaceMembers.userId, targetUserId)
+            )
+          )
+          .limit(1);
+
+        if (existingMembership) {
+          const prevRole = existingMembership.role as WorkspaceRole;
+          if (prevRole === item.role) {
+            continue;
+          }
+
+          if (prevRole === 'owner' && item.role !== 'owner') {
+            const owners = await tx
+              .select({ id: workspaceMembers.id })
+              .from(workspaceMembers)
+              .where(
+                and(
+                  eq(workspaceMembers.workspaceId, item.workspaceId),
+                  eq(workspaceMembers.role, 'owner')
+                )
+              );
+            if (owners.length <= 1) {
+              throw conflict(
+                'LAST_OWNER_PROTECTED',
+                'Cannot demote the last remaining owner of a workspace.'
+              );
+            }
+          }
+
+          await tx
+            .update(workspaceMembers)
+            .set({ role: item.role })
+            .where(eq(workspaceMembers.id, existingMembership.id));
+
+          await tx.execute(
+            sql`SELECT set_config('app.current_workspace_id', ${item.workspaceId}, true)`
+          );
+          await writeAuditLog(tx, {
+            workspaceId: item.workspaceId,
+            actorUserId,
+            action: 'member.role_updated',
+            entityType: 'workspace_member',
+            entityId: existingMembership.id,
+            beforeState: { userId: targetUserId, role: prevRole },
+            afterState: {
+              userId: targetUserId,
+              role: item.role,
+              source: 'admin_users_management',
+            },
+            ipAddress: meta.ipAddress,
+            userAgent: meta.userAgent,
+            requestId: meta.requestId,
+          });
+
+          workspaceChangesSummary.push({
+            workspaceId: item.workspaceId,
+            operation: 'role_updated',
+            previousRole: prevRole,
+            newRole: item.role,
+          });
+        } else {
+          const [insertedMembership] = await tx
+            .insert(workspaceMembers)
+            .values({
+              workspaceId: item.workspaceId,
+              userId: targetUserId,
+              role: item.role,
+              invitedBy: actorUserId,
+            })
+            .returning();
+
+          await tx.execute(
+            sql`SELECT set_config('app.current_workspace_id', ${item.workspaceId}, true)`
+          );
+          await writeAuditLog(tx, {
+            workspaceId: item.workspaceId,
+            actorUserId,
+            action: 'member.joined',
+            entityType: 'workspace_member',
+            entityId: insertedMembership!.id,
+            afterState: {
+              userId: targetUserId,
+              role: item.role,
+              source: 'admin_users_management',
+            },
+            ipAddress: meta.ipAddress,
+            userAgent: meta.userAgent,
+            requestId: meta.requestId,
+          });
+
+          workspaceChangesSummary.push({
+            workspaceId: item.workspaceId,
+            operation: 'added',
+            newRole: item.role,
+          });
+        }
+      }
+
+      // 5. Apply workspace membership removals (with last-owner guard)
+      for (const removeWsId of removeWorkspaceIds) {
+        const [existingMembership] = await tx
+          .select()
+          .from(workspaceMembers)
+          .where(
+            and(
+              eq(workspaceMembers.workspaceId, removeWsId),
+              eq(workspaceMembers.userId, targetUserId)
+            )
+          )
+          .limit(1);
+
+        if (!existingMembership) {
+          throw notFound('MEMBER_NOT_FOUND', 'User is not a member of the specified workspace.');
+        }
+
+        const prevRole = existingMembership.role as WorkspaceRole;
+        if (prevRole === 'owner') {
+          const owners = await tx
+            .select({ id: workspaceMembers.id })
+            .from(workspaceMembers)
+            .where(
+              and(eq(workspaceMembers.workspaceId, removeWsId), eq(workspaceMembers.role, 'owner'))
+            );
+          if (owners.length <= 1) {
+            throw conflict(
+              'LAST_OWNER_PROTECTED',
+              'Cannot remove the last remaining owner of a workspace.'
+            );
+          }
+        }
+
+        await tx.delete(workspaceMembers).where(eq(workspaceMembers.id, existingMembership.id));
+
+        await tx.execute(sql`SELECT set_config('app.current_workspace_id', ${removeWsId}, true)`);
+        await writeAuditLog(tx, {
+          workspaceId: removeWsId,
+          actorUserId,
+          action: 'member.removed',
+          entityType: 'workspace_member',
+          entityId: existingMembership.id,
+          beforeState: {
+            userId: targetUserId,
+            role: prevRole,
+            source: 'admin_users_management',
+          },
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          requestId: meta.requestId,
+        });
+
+        workspaceChangesSummary.push({
+          workspaceId: removeWsId,
+          operation: 'removed',
+          previousRole: prevRole,
+        });
+      }
+
+      // 6. Immediately revoke all active sessions when deactivating an account
       if (input.isActive === false && currentActive) {
         const revoked = await tx
           .update(sessions)
@@ -515,6 +744,12 @@ export async function updateAdminUser(
         'Cannot demote or deactivate the last active Super Administrator.'
       );
     }
+    if (code === '23514' && /cross-company workspace membership/i.test(message)) {
+      throw conflict(
+        'CROSS_ORGANIZATION_MEMBERSHIP_PROHIBITED',
+        'Cannot assign user to a workspace belonging to a different organization.'
+      );
+    }
     if (code === '23514' && /unverified|inactive|suspended/i.test(message)) {
       throw badRequest(
         'USER_NOT_ELIGIBLE_FOR_SUPER_ADMIN',
@@ -527,13 +762,22 @@ export async function updateAdminUser(
     throw err;
   }
 
-  if (input.fullName !== undefined || input.isActive !== undefined) {
+  if (
+    input.fullName !== undefined ||
+    input.isActive !== undefined ||
+    workspaceChangesSummary.length > 0
+  ) {
     await writePlatformAuditLog(db, {
       actorUserId,
       action:
         input.isActive !== undefined && input.isActive !== currentActive
           ? 'admin.user_status_changed'
-          : 'admin.user_updated',
+          : workspaceChangesSummary.length > 0 &&
+              input.fullName === undefined &&
+              input.isActive === undefined &&
+              input.platformRole === undefined
+            ? 'admin.user_workspace_access_updated'
+            : 'admin.user_updated',
       entityType: 'user',
       entityId: targetUserId,
       beforeState: {
@@ -544,6 +788,7 @@ export async function updateAdminUser(
         fullName: input.fullName?.trim() ?? target.fullName,
         isActive: nextActive,
         revokedSessionsCount,
+        workspaceChanges: workspaceChangesSummary,
       },
       ipAddress: meta.ipAddress,
       userAgent: meta.userAgent,

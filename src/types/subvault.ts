@@ -301,6 +301,7 @@ export interface AdminUserWorkspaceMembershipDto {
   workspaceName: string;
   workspaceType: 'personal' | 'company';
   role: WorkspaceRole;
+  permissions: string[];
 }
 
 export interface AdminUserDto {
@@ -350,6 +351,12 @@ export interface AdminWorkspaceOptionDto {
   name: string;
   slug: string;
   type: 'personal' | 'company';
+}
+
+export interface AdminWorkspacesResponse {
+  items: AdminWorkspaceOptionDto[];
+  permissionModel: 'role_derived';
+  rolePermissions: Record<WorkspaceRole, string[]>;
 }
 
 export interface PaginationMeta {

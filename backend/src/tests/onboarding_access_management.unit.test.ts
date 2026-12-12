@@ -551,7 +551,9 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () => 
 
     it('blocks self-deactivation and last Super Admin demotion/deactivation', async () => {
       const saId = crypto.randomUUID();
+      const saSessionId = crypto.randomUUID();
       const otherAdminId = crypto.randomUUID();
+      const otherSessionId = crypto.randomUUID();
       const saRecord = {
         id: saId,
         email: 'only-sa@example.com',
@@ -569,6 +571,7 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () => 
         updateAdminUser(
           { select: () => makeChainableSelect([saRecord]) } as unknown as SubVaultDb,
           saId,
+          saSessionId,
           saId,
           { isActive: false },
           { ipAddress: '127.0.0.1', userAgent: 'vitest', requestId: 'req_self' }
@@ -591,6 +594,7 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () => 
         updateAdminUser(
           mockLastSaDb,
           otherAdminId,
+          otherSessionId,
           saId,
           { platformRole: 'user' },
           { ipAddress: '127.0.0.1', userAgent: 'vitest', requestId: 'req_last_sa' }
@@ -613,6 +617,7 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () => 
         updateAdminUser(
           mockTwoSaDb,
           otherAdminId,
+          otherSessionId,
           saId,
           { isActive: false },
           { ipAddress: '127.0.0.1', userAgent: 'vitest', requestId: 'req_sa_deact' }
@@ -621,6 +626,55 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () => 
         statusCode: 409,
         code: 'SUPER_ADMIN_DEACTIVATE_REQUIRES_DEMOTION',
       });
+    });
+
+    it('exposes role-derived RBAC matrix and rejects client-supplied permission overrides', async () => {
+      const saId = crypto.randomUUID();
+      const saSessionId = crypto.randomUUID();
+      const targetId = crypto.randomUUID();
+      const wsId = crypto.randomUUID();
+      const token = signAccessToken({ sub: saId, sid: saSessionId }, env);
+
+      const app = buildAuthAndAdminApp({
+        sessionId: saSessionId,
+        userId: saId,
+        email: 'sa@example.com',
+        fullName: 'Super Admin',
+        isActive: true,
+        suspendedAt: null,
+        platformRole: 'super_admin',
+        emailVerifiedAt: new Date(),
+        lastReauthAt: new Date(),
+        activeWorkspaceId: null,
+      });
+
+      const cookie = `sv_access=${token}`;
+      const rbacRes = await request(app).get('/api/v1/admin/rbac').set('Cookie', cookie);
+      expect(rbacRes.status).toBe(200);
+      expect(rbacRes.body.permissionModel).toBe('role_derived');
+      expect(rbacRes.body.rolePermissions.editor).toEqual(rbacRes.body.rolePermissions.member);
+      expect(rbacRes.body.rolePermissions.editor).toHaveLength(8);
+
+      // Strict Zod schema rejects direct permission override payloads
+      const tamperPatchRes = await request(app)
+        .patch(`/api/v1/admin/users/${targetId}`)
+        .set('Cookie', cookie)
+        .send({
+          fullName: 'Valid Name',
+          permissions: ['workspace:owner_ops'],
+        });
+      expect(tamperPatchRes.status).toBe(400);
+      expect(tamperPatchRes.body.error.code).toBe('VALIDATION_ERROR');
+
+      const tamperPutRes = await request(app)
+        .put(`/api/v1/admin/users/${targetId}/workspaces/${wsId}`)
+        .set('Cookie', cookie)
+        .send({
+          role: 'viewer',
+          permissions: ['subscriptions:delete'],
+        });
+      expect(tamperPutRes.status).toBe(400);
+      expect(tamperPutRes.body.error.code).toBe('VALIDATION_ERROR');
     });
   });
 
@@ -656,6 +710,11 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () => 
       // All subvault_internal functions pin search_path = pg_catalog, public
       expect(sqlText).toContain('CREATE SCHEMA IF NOT EXISTS subvault_internal');
       expect(sqlText).toContain('SET search_path = pg_catalog, public');
+      // Ensures audit_scope column is created and triggers/grants uphold 0005 least-privilege invariants
+      expect(sqlText).toContain('ADD COLUMN IF NOT EXISTS audit_scope');
+      expect(sqlText).toContain('GRANT UPDATE (public_registration_enabled, updated_by_user_id, updated_at)');
+      expect(sqlText).toContain('REVOKE DELETE ON TABLE public.user_invitations');
+      expect(sqlText).toContain('subvault_internal.admin_set_user_platform_role(uuid, uuid, uuid, varchar, varchar, text)');
     });
   });
 });

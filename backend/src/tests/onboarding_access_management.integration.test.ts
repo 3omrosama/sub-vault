@@ -1,10 +1,11 @@
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { loadEnv } from '../config/env.js';
-import { sessions, userInvitations, users } from '../db/schema/index.js';
+import { organizations, sessions, userInvitations, users, workspaceMembers, workspaces } from '../db/schema/index.js';
 import { hashOpaqueToken } from '../modules/auth/auth.service.js';
+import { getRolePermissions } from '../rbac/permissions.js';
 import { bootstrapTestDatabase, teardownTestDatabase, type TestDbContext } from './setup.js';
 
 function parseCookies(setCookieHeaders: string[] | string | undefined): Record<string, string> {
@@ -43,7 +44,7 @@ describe('User Onboarding & Access Management — PostgreSQL 16 Integration Test
     // Starts with a fresh, unconfigured database (installation_completed=false, public_registration_enabled=false)
     ctx = await bootstrapTestDatabase();
     const env = loadEnv({
-      NODE_ENV: 'staging',
+      NODE_ENV: 'test',
       PORT: '4000',
       HOST: '127.0.0.1',
       TRUST_PROXY_HOPS: '1',
@@ -329,5 +330,267 @@ describe('User Onboarding & Access Management — PostgreSQL 16 Integration Test
       .from(sessions)
       .where(eq(sessions.userId, viewer!.id));
     expect(activeViewerSessions.every((s) => s.revokedAt !== null)).toBe(true);
+  });
+
+  it('rejects expired invitations cleanly on preview and acceptance', async () => {
+    const expInviteRes = await request(app)
+      .post('/api/v1/admin/invitations')
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(superAdminCookies))
+      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
+      .send({
+        email: 'expired-invitee@subvault.test',
+        platformRole: 'user',
+        expiresInDays: 1,
+      });
+    expect(expInviteRes.status).toBe(201);
+    const expToken = new URL(expInviteRes.body.inviteUrl).searchParams.get('inviteToken')!;
+
+    await ctx.adminRuntime.db
+      .update(userInvitations)
+      .set({
+        createdAt: new Date(Date.now() - 120_000),
+        expiresAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(userInvitations.id, expInviteRes.body.invitation.id));
+
+    const previewRes = await request(app).get(`/api/v1/onboarding/invitations/${expToken}`);
+    expect(previewRes.status).toBe(410);
+    expect(previewRes.body.error.code).toBe('INVITATION_EXPIRED');
+
+    const acceptRes = await request(app)
+      .post(`/api/v1/onboarding/invitations/${expToken}/accept`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .send({
+        fullName: 'Expired Invitee',
+        password: 'ExpiredPassword!2026',
+      });
+    expect(acceptRes.status).toBe(410);
+    expect(acceptRes.body.error.code).toBe('INVITATION_EXPIRED');
+  });
+
+  it('supports editing existing user workspace roles & memberships, exposes role-derived permissions, and enforces RBAC invariants', async () => {
+    // 1. Verify /api/v1/admin/rbac and /api/v1/admin/workspaces expose strict role-derived matrix
+    const rbacRes = await request(app)
+      .get('/api/v1/admin/rbac')
+      .set('Cookie', cookieHeader(superAdminCookies));
+    expect(rbacRes.status).toBe(200);
+    expect(rbacRes.body.permissionModel).toBe('role_derived');
+    expect(rbacRes.body.rolePermissions.editor).toEqual(getRolePermissions('member'));
+
+    // Look up invited-viewer (reactivate them first so they can also act)
+    const [viewer] = await ctx.adminRuntime.db
+      .select()
+      .from(users)
+      .where(eq(users.email, 'invited-viewer@subvault.test'));
+    expect(viewer).toBeDefined();
+
+    // Create a second company workspace owned by Super Admin to test multi-workspace role editing
+    const wsCreateRes = await request(app)
+      .post('/api/v1/workspaces')
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(superAdminCookies))
+      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
+      .send({ name: 'Operations Vault', defaultCurrency: 'EUR' });
+    expect(wsCreateRes.status).toBe(201);
+    const secondWorkspaceId = wsCreateRes.body.data.id as string;
+
+    // Reject client-supplied per-user permission override attempts
+    const rejectPermsOverride = await request(app)
+      .patch(`/api/v1/admin/users/${viewer!.id}`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(superAdminCookies))
+      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
+      .send({
+        workspaceMemberships: [{ workspaceId: primaryWorkspaceId, role: 'editor' }],
+        permissions: ['workspace:owner_ops', 'secrets:rotate_kek'],
+      });
+    expect(rejectPermsOverride.status).toBe(400);
+    expect(rejectPermsOverride.body.error.code).toBe('VALIDATION_ERROR');
+
+    // Update user: reactivate + change primaryWorkspaceId viewer -> editor + add to secondWorkspaceId as finance
+    const editRes = await request(app)
+      .patch(`/api/v1/admin/users/${viewer!.id}`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(superAdminCookies))
+      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
+      .send({
+        isActive: true,
+        workspaceMemberships: [
+          { workspaceId: primaryWorkspaceId, role: 'editor' },
+          { workspaceId: secondWorkspaceId, role: 'finance' },
+        ],
+      });
+    expect(editRes.status).toBe(200);
+    expect(editRes.body.user.isActive).toBe(true);
+
+    const primaryMembership = editRes.body.user.workspaces.find(
+      (w: { workspaceId: string }) => w.workspaceId === primaryWorkspaceId
+    );
+    const secondMembership = editRes.body.user.workspaces.find(
+      (w: { workspaceId: string }) => w.workspaceId === secondWorkspaceId
+    );
+    expect(primaryMembership.role).toBe('editor');
+    expect(primaryMembership.permissions).toEqual(getRolePermissions('editor'));
+    expect(secondMembership.role).toBe('finance');
+    expect(secondMembership.permissions).toEqual(getRolePermissions('finance'));
+
+    // Single-workspace role update endpoint (PUT) -> promote viewer to admin in primary workspace
+    const putRoleRes = await request(app)
+      .put(`/api/v1/admin/users/${viewer!.id}/workspaces/${primaryWorkspaceId}`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(superAdminCookies))
+      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
+      .send({ role: 'admin' });
+    expect(putRoleRes.status).toBe(200);
+    const updatedPrimary = putRoleRes.body.user.workspaces.find(
+      (w: { workspaceId: string }) => w.workspaceId === primaryWorkspaceId
+    );
+    expect(updatedPrimary.role).toBe('admin');
+    expect(updatedPrimary.permissions).toEqual(getRolePermissions('admin'));
+
+    // Remove user from secondWorkspaceId via DELETE endpoint
+    const removeWsRes = await request(app)
+      .delete(`/api/v1/admin/users/${viewer!.id}/workspaces/${secondWorkspaceId}`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(superAdminCookies))
+      .set('X-CSRF-Token', superAdminCookies.sv_csrf!);
+    expect(removeWsRes.status).toBe(200);
+    expect(
+      removeWsRes.body.user.workspaces.some(
+        (w: { workspaceId: string }) => w.workspaceId === secondWorkspaceId
+      )
+    ).toBe(false);
+
+    // Last Workspace Owner protection: cannot demote or remove sole owner (superAdminId) from secondWorkspaceId
+    const demoteLastOwner = await request(app)
+      .put(`/api/v1/admin/users/${superAdminId}/workspaces/${secondWorkspaceId}`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(superAdminCookies))
+      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
+      .send({ role: 'admin' });
+    expect(demoteLastOwner.status).toBe(409);
+    expect(demoteLastOwner.body.error.code).toBe('LAST_OWNER_PROTECTED');
+
+    const removeLastOwner = await request(app)
+      .delete(`/api/v1/admin/users/${superAdminId}/workspaces/${secondWorkspaceId}`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(superAdminCookies))
+      .set('X-CSRF-Token', superAdminCookies.sv_csrf!);
+    expect(removeLastOwner.status).toBe(409);
+    expect(removeLastOwner.body.error.code).toBe('LAST_OWNER_PROTECTED');
+
+    // Cross-organization workspace membership guard: user in Org A cannot be added to Org B's company workspace
+    const [orgA] = await ctx.adminRuntime.db
+      .insert(organizations)
+      .values({ name: 'Org Alpha', slug: 'org-alpha', createdBy: superAdminId })
+      .returning();
+    const [orgB] = await ctx.adminRuntime.db
+      .insert(organizations)
+      .values({ name: 'Org Beta', slug: 'org-beta', createdBy: superAdminId })
+      .returning();
+
+    await ctx.adminRuntime.db
+      .update(users)
+      .set({ organizationId: orgA!.id })
+      .where(eq(users.id, viewer!.id));
+
+    const [orgBWorkspace] = await ctx.adminRuntime.db
+      .insert(workspaces)
+      .values({
+        organizationId: orgB!.id,
+        name: 'Beta Company Vault',
+        slug: 'beta-company-vault',
+        type: 'company',
+        createdBy: superAdminId,
+      })
+      .returning();
+
+    const crossOrgRes = await request(app)
+      .put(`/api/v1/admin/users/${viewer!.id}/workspaces/${orgBWorkspace!.id}`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', cookieHeader(superAdminCookies))
+      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
+      .send({ role: 'member' });
+    expect(crossOrgRes.status).toBe(409);
+    expect(crossOrgRes.body.error.code).toBe('CROSS_ORGANIZATION_MEMBERSHIP_PROHIBITED');
+
+    // Clean up viewer's organizationId back to null so subsequent checks stay consistent
+    await ctx.adminRuntime.db
+      .update(workspaceMembers)
+      .set({ role: 'viewer' })
+      .where(
+        and(
+          eq(workspaceMembers.workspaceId, primaryWorkspaceId),
+          eq(workspaceMembers.userId, viewer!.id)
+        )
+      );
+  });
+
+  it('verifies PostgreSQL Migration 0005/0006 database invariants and least-privilege grants under subvault_app role', async () => {
+    const appPool = ctx.appRuntime.pool;
+
+    // 1. Verify Migration 0005 invariant: zero SECURITY DEFINER functions in `public` schema
+    const publicSecDef = await ctx.adminRuntime.pool.query(
+      `SELECT p.proname
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public' AND p.prosecdef = true`
+    );
+    expect(publicSecDef.rows).toEqual([]);
+
+    // 2. Verify all subvault_internal functions pin search_path and execute under non-superuser subvault_app_test
+    const internalFns = await ctx.adminRuntime.pool.query(
+      `SELECT p.proname, p.prosecdef, p.proconfig
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'subvault_internal'`
+    );
+    expect(internalFns.rows.length).toBe(3);
+    for (const fn of internalFns.rows) {
+      expect(fn.prosecdef).toBe(true);
+      expect(fn.proconfig).toContain('search_path=pg_catalog, public');
+    }
+
+    // 3. Verify subvault_app_test cannot INSERT/DELETE system_settings or overwrite installation_completed
+    await expect(
+      appPool.query(
+        `INSERT INTO public.system_settings (id, installation_completed) VALUES (2, false)`
+      )
+    ).rejects.toMatchObject({ code: '42501' });
+
+    await expect(
+      appPool.query(`DELETE FROM public.system_settings WHERE id = 1`)
+    ).rejects.toMatchObject({ code: '42501' });
+
+    await expect(
+      appPool.query(`UPDATE public.system_settings SET installation_completed = false WHERE id = 1`)
+    ).rejects.toMatchObject({ code: '42501' });
+
+    // 4. Verify subvault_app_test cannot DELETE user_invitations
+    await expect(appPool.query(`DELETE FROM public.user_invitations`)).rejects.toMatchObject({
+      code: '42501',
+    });
+
+    // 5. Verify subvault_app_test cannot directly UPDATE public.users.platform_role or call admin_set_user_platform_role with a forged sessionId
+    await expect(
+      appPool.query(`UPDATE public.users SET platform_role = 'super_admin' WHERE id = $1`, [
+        superAdminId,
+      ])
+    ).rejects.toMatchObject({ code: '42501' });
+
+    await expect(
+      appPool.query(
+        `SELECT * FROM subvault_internal.admin_set_user_platform_role(
+           $1::uuid,
+           '00000000-0000-4000-8000-000000000099'::uuid,
+           $1::uuid,
+           'user',
+           'forged_session_test',
+           'test'
+         )`,
+        [superAdminId]
+      )
+    ).rejects.toMatchObject({ code: '42501' });
   });
 });
