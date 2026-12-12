@@ -13,6 +13,7 @@ interface CidrMatcher {
   family: 4 | 6;
   network: bigint;
   mask: bigint;
+  prefixLength: number;
 }
 
 export type TrustProxyFn = (addr: string, hopIndex: number) => boolean;
@@ -124,19 +125,20 @@ function parseSingleCidr(entry: string): CidrMatcher | null {
   const maxBits = parsedIp.family === 4 ? 32 : 128;
   let prefixLength = maxBits;
   if (prefixPart !== null) {
-    if (!/^\d{1,3}$/.test(prefixPart)) return null;
+    if (!/^[1-9]\d{0,2}$/.test(prefixPart)) return null;
     prefixLength = Number(prefixPart);
-    if (prefixLength < 0 || prefixLength > maxBits) return null;
+    if (prefixLength < 1 || prefixLength > maxBits) return null;
   }
 
   const hostBits = BigInt(maxBits - prefixLength);
   const allOnes = (1n << BigInt(maxBits)) - 1n;
-  const mask = prefixLength === 0 ? 0n : (allOnes ^ ((1n << hostBits) - 1n)) & allOnes;
+  const mask = (allOnes ^ ((1n << hostBits) - 1n)) & allOnes;
 
   return {
     family: parsedIp.family,
     network: parsedIp.value & mask,
     mask,
+    prefixLength,
   };
 }
 
@@ -163,8 +165,19 @@ export function validateTrustedProxyCidrs(rawCidrs: string): string | null {
   const entries = expandTrustedProxyTokens(rawCidrs);
   for (const entry of entries) {
     if (!parseSingleCidr(entry)) {
-      return `Invalid TRUSTED_PROXY_CIDRS entry: "${entry}". Expected loopback, linklocal, uniquelocal, or valid IP/CIDR.`;
+      return `Invalid TRUSTED_PROXY_CIDRS entry: "${entry}". Expected loopback, linklocal, uniquelocal, or valid non-/0 IP/CIDR.`;
     }
+  }
+  return null;
+}
+
+export function validateSubnetCidr(rawCidr: string): string | null {
+  const trimmed = rawCidr.trim();
+  if (!trimmed.includes('/')) {
+    return `Invalid subnet CIDR "${rawCidr}". Expected explicit prefix length (e.g. 172.28.0.0/24).`;
+  }
+  if (!parseSingleCidr(trimmed)) {
+    return `Invalid subnet CIDR "${rawCidr}". Expected valid non-/0 IPv4 or IPv6 CIDR (e.g. 172.28.0.0/24).`;
   }
   return null;
 }
@@ -180,6 +193,25 @@ function compileTrustedProxyMatchers(rawCidrs: string): CidrMatcher[] {
     matchers.push(parsed);
   }
   return matchers;
+}
+
+export function isCidrCoveredByTrustedProxyCidrs(
+  subnetCidr: string,
+  trustedProxyCidrs: string
+): boolean {
+  const subnet = parseSingleCidr(subnetCidr.trim());
+  if (!subnet) return false;
+  const matchers = compileTrustedProxyMatchers(trustedProxyCidrs);
+  for (const matcher of matchers) {
+    if (
+      matcher.family === subnet.family &&
+      matcher.prefixLength <= subnet.prefixLength &&
+      (subnet.network & matcher.mask) === matcher.network
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isAddressInMatchers(addr: string, matchers: readonly CidrMatcher[]): boolean {

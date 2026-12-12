@@ -1,11 +1,14 @@
 #!/bin/sh
 set -eu
 
-CONF_FILE="/etc/nginx/conf.d/default.conf"
+CONF_FILE="${CONF_FILE:-/etc/nginx/conf.d/default.conf}"
+NGINX_MAIN_CONF="${NGINX_MAIN_CONF:-/etc/nginx/nginx.conf}"
+NGINX_BIN="${NGINX_BIN:-nginx}"
 RAW_CIDRS="${TRUSTED_UPSTREAM_PROXY_CIDRS:-}"
 
-# Keep default geo allowlist (127.0.0.1/32, ::1/128, 172.28.0.1/32) unless overridden.
-if [ -z "$RAW_CIDRS" ]; then
+# When unset/empty, keep default geo allowlist (127.0.0.1/32, ::1/128) unchanged.
+RAW_CIDRS_TRIMMED="$(printf '%s' "$RAW_CIDRS" | tr -d '[:space:]')"
+if [ -z "$RAW_CIDRS_TRIMMED" ]; then
   exit 0
 fi
 
@@ -14,33 +17,131 @@ if [ ! -f "$CONF_FILE" ]; then
   exit 1
 fi
 
-SNIPPET_FILE="$(mktemp)"
-TMP_CONF="$(mktemp)"
-trap 'rm -f "$SNIPPET_FILE" "$TMP_CONF"' EXIT
+TMP_DIR="$(mktemp -d)"
+SNIPPET_FILE="$TMP_DIR/geo_snippet.conf"
+TMP_CONF="$TMP_DIR/$(basename "$CONF_FILE")"
+TMP_CONF_D="$TMP_DIR/conf.d"
+TMP_MAIN_CONF="$TMP_DIR/nginx.conf"
+BACKUP_CONF="$TMP_DIR/default.conf.bak"
+mkdir -p "$TMP_CONF_D"
 
-RAW_CIDRS_TRIMMED="$(printf '%s' "$RAW_CIDRS" | tr -d '[:space:]')"
-if [ -z "$RAW_CIDRS_TRIMMED" ]; then
-  exit 0
-fi
+trap 'rm -rf "$TMP_DIR"' EXIT
 
-RAW_CIDRS_LOWER="$(printf '%s' "$RAW_CIDRS_TRIMMED" | tr '[:upper:]' '[:lower:]')"
+# Preserve an exact copy of original configuration before attempting any changes
+cp -p "$CONF_FILE" "$BACKUP_CONF"
+
+# Strict POSIX awk validation for IPv4/IPv6 CIDR entries (rejects malformed IPs, out-of-range prefixes, and /0)
+VALIDATED_LINES="$(
+  printf '%s' "$RAW_CIDRS" | awk '
+    function is_valid_ipv4(ip,    parts, n, i, o) {
+      n = split(ip, parts, ".")
+      if (n != 4) return 0
+      for (i = 1; i <= 4; i++) {
+        if (parts[i] !~ /^(0|[1-9][0-9]*)$/) return 0
+        if (length(parts[i]) > 3) return 0
+        o = parts[i] + 0
+        if (o < 0 || o > 255) return 0
+      }
+      return 1
+    }
+    function is_hex_group(g) {
+      return (g ~ /^[0-9a-fA-F]+$/ && length(g) >= 1 && length(g) <= 4)
+    }
+    function count_v6_side(side, allow_v4_tail,    toks, n, i, total) {
+      if (side == "") return 0
+      n = split(side, toks, ":")
+      total = 0
+      for (i = 1; i <= n; i++) {
+        if (toks[i] == "") return -1
+        if (index(toks[i], ".") > 0) {
+          if (!allow_v4_tail || i != n) return -1
+          if (!is_valid_ipv4(toks[i])) return -1
+          total += 2
+        } else {
+          if (!is_hex_group(toks[i])) return -1
+          total += 1
+        }
+      }
+      return total
+    }
+    function is_valid_ipv6(ip,    dc_idx, left, right, lc, rc) {
+      if (ip ~ /:::/) return 0
+      dc_idx = index(ip, "::")
+      if (dc_idx > 0) {
+        left = substr(ip, 1, dc_idx - 1)
+        right = substr(ip, dc_idx + 2)
+        if (index(right, "::") > 0) return 0
+        lc = count_v6_side(left, 0)
+        rc = count_v6_side(right, 1)
+        if (lc < 0 || rc < 0) return 0
+        if (lc + rc >= 8) return 0
+        return 1
+      }
+      return (count_v6_side(ip, 1) == 8)
+    }
+    function validate_entry(token,    slash_idx, ip_part, prefix_part, max_bits, p) {
+      slash_idx = index(token, "/")
+      if (slash_idx == 0) {
+        if (is_valid_ipv4(token) || is_valid_ipv6(token)) return 1
+        return 0
+      }
+      ip_part = substr(token, 1, slash_idx - 1)
+      prefix_part = substr(token, slash_idx + 1)
+      if (ip_part == "" || prefix_part == "") return 0
+      if (index(prefix_part, "/") > 0) return 0
+      if (prefix_part !~ /^[1-9][0-9]*$/ || length(prefix_part) > 3) return 0
+
+      if (is_valid_ipv4(ip_part)) {
+        max_bits = 32
+      } else if (is_valid_ipv6(ip_part)) {
+        max_bits = 128
+      } else {
+        return 0
+      }
+
+      p = prefix_part + 0
+      if (p < 1 || p > max_bits) return 0
+      return 1
+    }
+    BEGIN { RS = "," }
+    {
+      token = $0
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", token)
+      if (token == "") next
+      if (tolower(token) == "none") {
+        saw_none = 1
+        next
+      }
+      if (!validate_entry(token)) {
+        printf "[SubVault Edge Nginx] ERROR: Invalid TRUSTED_UPSTREAM_PROXY_CIDRS entry: \"%s\". Expected valid non-/0 IPv4/IPv6 CIDR or \"none\".\n", token > "/dev/stderr"
+        exit 1
+      }
+      count++
+      entries[count] = token
+    }
+    END {
+      if (saw_none && count > 0) {
+        print "[SubVault Edge Nginx] ERROR: TRUSTED_UPSTREAM_PROXY_CIDRS cannot combine \"none\" with CIDR entries." > "/dev/stderr"
+        exit 1
+      }
+      if (!saw_none && count == 0) {
+        print "[SubVault Edge Nginx] ERROR: TRUSTED_UPSTREAM_PROXY_CIDRS contains no valid CIDR entries." > "/dev/stderr"
+        exit 1
+      }
+      for (i = 1; i <= count; i++) {
+        print entries[i]
+      }
+    }
+  '
+)" || exit 1
 
 {
   printf 'geo $subvault_trusted_upstream_proxy {\n'
   printf '    default 0;\n'
-  if [ "$RAW_CIDRS_LOWER" != "none" ]; then
-    OLD_IFS="$IFS"
-    IFS=','
-    for raw_token in $RAW_CIDRS; do
-      token="$(printf '%s' "$raw_token" | tr -d '[:space:]')"
-      [ -z "$token" ] && continue
-      if ! printf '%s' "$token" | grep -Eq '^[0-9a-fA-F:.]+(/[0-9]{1,3})?$'; then
-        echo "[SubVault Edge Nginx] ERROR: Invalid TRUSTED_UPSTREAM_PROXY_CIDRS entry: $token" >&2
-        exit 1
-      fi
-      printf '    %s 1;\n' "$token"
+  if [ -n "$VALIDATED_LINES" ]; then
+    printf '%s\n' "$VALIDATED_LINES" | while IFS= read -r cidr; do
+      [ -n "$cidr" ] && printf '    %s 1;\n' "$cidr"
     done
-    IFS="$OLD_IFS"
   fi
   printf '}\n'
 } > "$SNIPPET_FILE"
@@ -63,9 +164,60 @@ awk -v snippet="$SNIPPET_FILE" '
   !in_geo { print }
   END {
     if (!replaced) {
+      print "[SubVault Edge Nginx] ERROR: geo $subvault_trusted_upstream_proxy block not found in " FILENAME > "/dev/stderr"
       exit 2
     }
   }
 ' "$CONF_FILE" > "$TMP_CONF"
 
-cat "$TMP_CONF" > "$CONF_FILE"
+# Stage all conf.d files into $TMP_CONF_D with candidate $TMP_CONF replacing $(basename "$CONF_FILE")
+CONF_DIR="$(dirname "$CONF_FILE")"
+CONF_BASE="$(basename "$CONF_FILE")"
+for existing in "$CONF_DIR"/*.conf; do
+  [ -e "$existing" ] || continue
+  [ "$(basename "$existing")" = "$CONF_BASE" ] && continue
+  cp -p "$existing" "$TMP_CONF_D/"
+done
+cp "$TMP_CONF" "$TMP_CONF_D/$CONF_BASE"
+
+# Test the staged configuration with `nginx -t` BEFORE mutating $CONF_FILE
+if [ -f "$NGINX_MAIN_CONF" ]; then
+  awk -v conf_dir="$CONF_DIR" -v tmp_conf_d="$TMP_CONF_D" -v pid_file="$TMP_DIR/nginx.pid" '
+    /^[[:space:]]*pid[[:space:]]+/ {
+      printf "pid %s;\n", pid_file
+      next
+    }
+    {
+      gsub(conf_dir "/\\*\\.conf", tmp_conf_d "/*.conf")
+      print
+    }
+  ' "$NGINX_MAIN_CONF" > "$TMP_MAIN_CONF"
+else
+  cat > "$TMP_MAIN_CONF" <<EOF
+pid $TMP_DIR/nginx.pid;
+events { worker_connections 64; }
+http {
+    client_body_temp_path $TMP_DIR/body;
+    proxy_temp_path $TMP_DIR/proxy;
+    fastcgi_temp_path $TMP_DIR/fastcgi;
+    uwsgi_temp_path $TMP_DIR/uwsgi;
+    scgi_temp_path $TMP_DIR/scgi;
+    access_log off;
+    error_log $TMP_DIR/error.log warn;
+    include $TMP_CONF_D/*.conf;
+}
+EOF
+fi
+
+if ! "$NGINX_BIN" -t -c "$TMP_MAIN_CONF" >/dev/null 2>&1; then
+  echo "[SubVault Edge Nginx] ERROR: Generated Nginx configuration failed 'nginx -t'; preserving original $CONF_FILE." >&2
+  "$NGINX_BIN" -t -c "$TMP_MAIN_CONF" >&2 || true
+  exit 1
+fi
+
+# Atomically apply validated configuration, restoring backup on any unexpected failure
+if ! cp "$TMP_CONF" "$CONF_FILE"; then
+  cp -p "$BACKUP_CONF" "$CONF_FILE" || true
+  echo "[SubVault Edge Nginx] ERROR: Failed writing $CONF_FILE; restored original configuration." >&2
+  exit 1
+fi

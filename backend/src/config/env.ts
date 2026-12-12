@@ -5,6 +5,8 @@ import { z } from 'zod';
 import {
   DEFAULT_TRUSTED_PROXY_CIDRS,
   extractHttpOrigin,
+  isCidrCoveredByTrustedProxyCidrs,
+  validateSubnetCidr,
   validateTrustedProxyCidrs,
 } from '../middleware/origin.js';
 
@@ -109,6 +111,20 @@ const envSchema = z
     PORT: z.coerce.number().int().min(1).max(65535).default(4000),
     HOST: z.string().min(1).default('127.0.0.1'),
     TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(2),
+    EDGE_NET_SUBNET: z
+      .string()
+      .trim()
+      .superRefine((val, ctx) => {
+        if (!val) return;
+        const errorMsg = validateSubnetCidr(val);
+        if (errorMsg) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: errorMsg,
+          });
+        }
+      })
+      .optional(),
     TRUSTED_PROXY_CIDRS: z
       .string()
       .default(DEFAULT_TRUSTED_PROXY_CIDRS)
@@ -265,6 +281,20 @@ const envSchema = z
       });
     }
 
+    if (
+      data.EDGE_NET_SUBNET &&
+      data.TRUST_PROXY_HOPS > 0 &&
+      validateTrustedProxyCidrs(data.TRUSTED_PROXY_CIDRS) === null &&
+      validateSubnetCidr(data.EDGE_NET_SUBNET) === null &&
+      !isCidrCoveredByTrustedProxyCidrs(data.EDGE_NET_SUBNET, data.TRUSTED_PROXY_CIDRS)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['TRUSTED_PROXY_CIDRS'],
+        message: `EDGE_NET_SUBNET (${data.EDGE_NET_SUBNET}) is not covered by TRUSTED_PROXY_CIDRS ("${data.TRUSTED_PROXY_CIDRS}"). Include ${data.EDGE_NET_SUBNET} in TRUSTED_PROXY_CIDRS so Edge Nginx requests on edge_net are trusted.`,
+      });
+    }
+
     if (data.STORAGE_DRIVER === 'minio' && (!data.MINIO_ACCESS_KEY || !data.MINIO_SECRET_KEY)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -383,6 +413,8 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     source.TRUSTED_PROXY_CIDRS !== undefined
       ? source.TRUSTED_PROXY_CIDRS.trim()
       : DEFAULT_TRUSTED_PROXY_CIDRS;
+  const rawEdgeNetSubnet = source.EDGE_NET_SUBNET?.trim();
+  const edgeNetSubnet = rawEdgeNetSubnet && rawEdgeNetSubnet.length > 0 ? rawEdgeNetSubnet : undefined;
 
   const minioUseSsl = parseOptionalBool(source.MINIO_USE_SSL, false);
   const minioAccessKey =
@@ -408,6 +440,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
   const parsed = envSchema.safeParse({
     ...source,
     NODE_ENV: nodeEnv,
+    EDGE_NET_SUBNET: edgeNetSubnet,
     TRUSTED_PROXY_CIDRS: trustedProxyCidrs,
     CORS_ORIGIN: rawCorsOrigin,
     DATABASE_URL: databaseUrl,
