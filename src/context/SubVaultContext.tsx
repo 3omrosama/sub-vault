@@ -33,6 +33,13 @@ import {
   WorkspaceSummary,
 } from '../types/subvault';
 import { buildNotifications } from '../utils/calculations';
+import {
+  buildRelativeUrlWithPage,
+  DEFAULT_NAV_MODULE,
+  hasInvalidNavModuleParam,
+  isValidNavModuleId,
+  parseNavModuleFromSearch,
+} from '../utils/navigation';
 
 export interface SubscriptionFilterIntent {
   status?: string;
@@ -178,36 +185,52 @@ interface SubVaultContextValue {
     currentPassword: string;
   }) => Promise<{ ok: boolean; pendingEmail?: string; expiresAt?: string; error?: string }>;
   verifyUserEmailChange: (code: string) => Promise<{ ok: boolean; error?: string }>;
-  getWorkspaceSmtpSettings: () => Promise<{
+  getWorkspaceSmtpSettings: (workspaceId?: string) => Promise<{
     ok: boolean;
+    workspaceId?: string;
+    stale?: boolean;
     data?: SmtpSettingsDto;
     error?: string;
   }>;
-  saveWorkspaceSmtpSettings: (payload: {
-    isEnabled: boolean;
-    host: string;
-    port: number;
-    encryption: SmtpEncryptionMode;
-    username?: string;
-    password?: string;
-    clearPassword?: boolean;
-    senderName: string;
-    senderEmail: string;
-  }) => Promise<{ ok: boolean; data?: SmtpSettingsDto; error?: string }>;
-  testWorkspaceSmtpSettings: (payload: {
-    mode: 'verify' | 'send_test';
-    recipientEmail?: string;
-    draftConfig?: {
+  saveWorkspaceSmtpSettings: (
+    payload: {
+      isEnabled: boolean;
       host: string;
       port: number;
       encryption: SmtpEncryptionMode;
       username?: string;
       password?: string;
+      clearPassword?: boolean;
       senderName: string;
       senderEmail: string;
-    };
-  }) => Promise<{
+    },
+    workspaceId?: string
+  ) => Promise<{
     ok: boolean;
+    workspaceId?: string;
+    stale?: boolean;
+    data?: SmtpSettingsDto;
+    error?: string;
+  }>;
+  testWorkspaceSmtpSettings: (
+    payload: {
+      mode: 'verify' | 'send_test';
+      recipientEmail?: string;
+      draftConfig?: {
+        host: string;
+        port: number;
+        encryption: SmtpEncryptionMode;
+        username?: string;
+        password?: string;
+        senderName: string;
+        senderEmail: string;
+      };
+    },
+    workspaceId?: string
+  ) => Promise<{
+    ok: boolean;
+    workspaceId?: string;
+    stale?: boolean;
     serverBanner?: string;
     latencyMs?: number;
     recipientEmail?: string;
@@ -268,14 +291,53 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     legacyLocalStorageHelper.readLegacyDatabase()
   );
 
-  const [activeModule, setActiveModule] = useState<NavModuleId>('dashboard');
+  const [activeModule, setActiveModuleState] = useState<NavModuleId>(() =>
+    typeof window !== 'undefined'
+      ? parseNavModuleFromSearch(window.location.search)
+      : DEFAULT_NAV_MODULE
+  );
   const [pendingSubFilter, setPendingSubFilter] = useState<SubscriptionFilterIntent | null>(null);
   const [isSubModalOpen, setIsSubModalOpen] = useState(false);
   const [editingSubscription, setEditingSubscription] = useState<Subscription | null>(null);
   const [inspectedSubscriptionId, setInspectedSubscriptionId] = useState<string | null>(null);
 
+  const activeWorkspaceIdRef = useRef<string | null>(activeWorkspaceId);
+  activeWorkspaceIdRef.current = activeWorkspaceId;
+  const workspaceSwitchSeqRef = useRef(0);
+  const hydrateSeqRef = useRef(0);
   const pendingSettingsRef = useRef<Partial<AppSettings> | null>(null);
   const settingsTimerRef = useRef<number | null>(null);
+
+  const setActiveModule = useCallback((mod: NavModuleId) => {
+    const safeModule: NavModuleId = isValidNavModuleId(mod) ? mod : DEFAULT_NAV_MODULE;
+    setActiveModuleState(safeModule);
+
+    if (typeof window === 'undefined') return;
+    const nextUrl = buildRelativeUrlWithPage(window.location, safeModule);
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextUrl !== currentUrl) {
+      window.history.pushState({ subvaultPage: safeModule }, '', nextUrl);
+    }
+  }, []);
+
+  // Normalize invalid ?page= query param once on mount (preserving tokens/other params)
+  // and sync activeModule with browser Back/Forward navigation.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (hasInvalidNavModuleParam(window.location.search)) {
+      const normalizedModule = parseNavModuleFromSearch(window.location.search);
+      const normalizedUrl = buildRelativeUrlWithPage(window.location, normalizedModule);
+      window.history.replaceState({ subvaultPage: normalizedModule }, document.title, normalizedUrl);
+      setActiveModuleState(normalizedModule);
+    }
+
+    const handlePopState = () => {
+      const nextModule = parseNavModuleFromSearch(window.location.search);
+      setActiveModuleState(nextModule);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   const clearAuthError = useCallback(() => setAuthError(null), []);
   const clearSyncError = useCallback(() => setSyncError(null), []);
@@ -287,19 +349,28 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   const hydrateWorkspaceState = useCallback(async (wid: string) => {
+    const seq = ++hydrateSeqRef.current;
     setIsSyncing(true);
     try {
       const state = await subVaultRepository.fetchWorkspaceState(wid);
+      if (hydrateSeqRef.current !== seq || activeWorkspaceIdRef.current !== wid) {
+        return;
+      }
       setDb(state);
       setSyncError(null);
     } finally {
-      setIsSyncing(false);
+      if (hydrateSeqRef.current === seq) {
+        setIsSyncing(false);
+      }
     }
   }, []);
 
   // Register global 401 session-expired handler
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      workspaceSwitchSeqRef.current += 1;
+      hydrateSeqRef.current += 1;
+      activeWorkspaceIdRef.current = null;
       setAuthStatus('unauthenticated');
       setAuthUser(null);
       setWorkspaces([]);
@@ -343,12 +414,13 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const session = await subVaultRepository.getMe();
         if (cancelled) return;
         const targetWid = session.activeWorkspaceId || session.workspaces[0]?.id || null;
+        activeWorkspaceIdRef.current = targetWid;
         setAuthUser(session.user);
         setWorkspaces(session.workspaces);
         setActiveWorkspaceId(targetWid);
         if (targetWid) {
           const state = await subVaultRepository.fetchWorkspaceState(targetWid);
-          if (cancelled) return;
+          if (cancelled || activeWorkspaceIdRef.current !== targetWid) return;
           setDb(state);
         }
         setAuthStatus('authenticated');
@@ -387,6 +459,7 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       try {
         const session = await subVaultRepository.login(email, password);
         const targetWid = session.activeWorkspaceId || session.workspaces[0]?.id || null;
+        activeWorkspaceIdRef.current = targetWid;
         setAuthUser(session.user);
         setWorkspaces(session.workspaces);
         setActiveWorkspaceId(targetWid);
@@ -427,6 +500,7 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           publicRegistrationEnabled: false,
         });
         const targetWid = session.activeWorkspaceId || session.workspaces[0]?.id || null;
+        activeWorkspaceIdRef.current = targetWid;
         setAuthUser(session.user);
         setWorkspaces(session.workspaces);
         setActiveWorkspaceId(targetWid);
@@ -460,6 +534,7 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           preferredTheme: db.settings.theme,
         });
         const targetWid = session.activeWorkspaceId || session.workspaces[0]?.id || null;
+        activeWorkspaceIdRef.current = targetWid;
         setAuthUser(session.user);
         setWorkspaces(session.workspaces);
         setActiveWorkspaceId(targetWid);
@@ -494,6 +569,7 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           preferredTheme: db.settings.theme,
         });
         const targetWid = session.activeWorkspaceId || session.workspaces[0]?.id || null;
+        activeWorkspaceIdRef.current = targetWid;
         setAuthUser(session.user);
         setWorkspaces(session.workspaces);
         setActiveWorkspaceId(targetWid);
@@ -519,6 +595,9 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch {
       // Clear local session state even if network request fails
     } finally {
+      workspaceSwitchSeqRef.current += 1;
+      hydrateSeqRef.current += 1;
+      activeWorkspaceIdRef.current = null;
       setAuthUser(null);
       setWorkspaces([]);
       setActiveWorkspaceId(null);
@@ -541,16 +620,23 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const switchWorkspace = useCallback(
     async (workspaceId: string) => {
+      const seq = ++workspaceSwitchSeqRef.current;
       try {
         setIsSyncing(true);
         await subVaultRepository.switchWorkspace(workspaceId);
+        if (workspaceSwitchSeqRef.current !== seq) return;
+        activeWorkspaceIdRef.current = workspaceId;
         setActiveWorkspaceId(workspaceId);
         setInspectedSubscriptionId(null);
         await hydrateWorkspaceState(workspaceId);
       } catch (err) {
-        reportError(err, 'Failed to switch workspace.');
+        if (workspaceSwitchSeqRef.current === seq) {
+          reportError(err, 'Failed to switch workspace.');
+        }
       } finally {
-        setIsSyncing(false);
+        if (workspaceSwitchSeqRef.current === seq) {
+          setIsSyncing(false);
+        }
       }
     },
     [hydrateWorkspaceState, reportError]
@@ -561,11 +647,14 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       name: string,
       defaultCurrency: CurrencyCode
     ): Promise<{ ok: boolean; error?: string }> => {
+      const seq = ++workspaceSwitchSeqRef.current;
       try {
         setIsSyncing(true);
         const ws = await subVaultRepository.createWorkspace(name, defaultCurrency);
         setWorkspaces((prev) => [...prev, ws]);
         await subVaultRepository.switchWorkspace(ws.id);
+        if (workspaceSwitchSeqRef.current !== seq) return { ok: true };
+        activeWorkspaceIdRef.current = ws.id;
         setActiveWorkspaceId(ws.id);
         setInspectedSubscriptionId(null);
         await hydrateWorkspaceState(ws.id);
@@ -573,7 +662,9 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       } catch (err) {
         return { ok: false, error: reportError(err, 'Failed to create workspace.') };
       } finally {
-        setIsSyncing(false);
+        if (workspaceSwitchSeqRef.current === seq) {
+          setIsSyncing(false);
+        }
       }
     },
     [hydrateWorkspaceState, reportError]
@@ -627,10 +718,13 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [notifications]
   );
 
-  const navigateToSubscriptionsWithFilter = useCallback((intent: SubscriptionFilterIntent) => {
-    setPendingSubFilter(intent);
-    setActiveModule('subscriptions');
-  }, []);
+  const navigateToSubscriptionsWithFilter = useCallback(
+    (intent: SubscriptionFilterIntent) => {
+      setPendingSubFilter(intent);
+      setActiveModule('subscriptions');
+    },
+    [setActiveModule]
+  );
 
   const clearPendingSubFilter = useCallback(() => {
     setPendingSubFilter(null);
@@ -1280,79 +1374,143 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     []
   );
 
-  const getWorkspaceSmtpSettings = useCallback(async (): Promise<{
-    ok: boolean;
-    data?: SmtpSettingsDto;
-    error?: string;
-  }> => {
-    if (!activeWorkspaceId) return { ok: false, error: 'No active workspace.' };
-    try {
-      const data = await subVaultRepository.getSmtpSettings(activeWorkspaceId);
-      return { ok: true, data };
-    } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : 'Failed to load SMTP settings.',
-      };
-    }
-  }, [activeWorkspaceId]);
-
-  const saveWorkspaceSmtpSettings = useCallback(
-    async (payload: {
-      isEnabled: boolean;
-      host: string;
-      port: number;
-      encryption: SmtpEncryptionMode;
-      username?: string;
-      password?: string;
-      clearPassword?: boolean;
-      senderName: string;
-      senderEmail: string;
-    }): Promise<{ ok: boolean; data?: SmtpSettingsDto; error?: string }> => {
-      if (!activeWorkspaceId) return { ok: false, error: 'No active workspace.' };
+  const getWorkspaceSmtpSettings = useCallback(
+    async (
+      workspaceId?: string
+    ): Promise<{
+      ok: boolean;
+      workspaceId?: string;
+      stale?: boolean;
+      data?: SmtpSettingsDto;
+      error?: string;
+    }> => {
+      const targetWid = workspaceId ?? activeWorkspaceIdRef.current;
+      if (!targetWid) return { ok: false, error: 'No active workspace.' };
+      if (workspaceId && activeWorkspaceIdRef.current && workspaceId !== activeWorkspaceIdRef.current) {
+        return {
+          ok: false,
+          workspaceId: targetWid,
+          stale: true,
+          error: 'Active workspace changed.',
+        };
+      }
       try {
-        setIsSyncing(true);
-        const data = await subVaultRepository.updateSmtpSettings(activeWorkspaceId, payload);
-        return { ok: true, data };
+        const data = await subVaultRepository.getSmtpSettings(targetWid);
+        return {
+          ok: true,
+          workspaceId: targetWid,
+          stale: activeWorkspaceIdRef.current !== targetWid,
+          data,
+        };
       } catch (err) {
         return {
           ok: false,
+          workspaceId: targetWid,
+          stale: activeWorkspaceIdRef.current !== targetWid,
+          error: err instanceof Error ? err.message : 'Failed to load SMTP settings.',
+        };
+      }
+    },
+    []
+  );
+
+  const saveWorkspaceSmtpSettings = useCallback(
+    async (
+      payload: {
+        isEnabled: boolean;
+        host: string;
+        port: number;
+        encryption: SmtpEncryptionMode;
+        username?: string;
+        password?: string;
+        clearPassword?: boolean;
+        senderName: string;
+        senderEmail: string;
+      },
+      workspaceId?: string
+    ): Promise<{
+      ok: boolean;
+      workspaceId?: string;
+      stale?: boolean;
+      data?: SmtpSettingsDto;
+      error?: string;
+    }> => {
+      const targetWid = workspaceId ?? activeWorkspaceIdRef.current;
+      if (!targetWid) return { ok: false, error: 'No active workspace.' };
+      if (workspaceId && activeWorkspaceIdRef.current && workspaceId !== activeWorkspaceIdRef.current) {
+        return {
+          ok: false,
+          workspaceId: targetWid,
+          stale: true,
+          error: 'Active workspace changed before saving SMTP settings.',
+        };
+      }
+      try {
+        setIsSyncing(true);
+        const data = await subVaultRepository.updateSmtpSettings(targetWid, payload);
+        return {
+          ok: true,
+          workspaceId: targetWid,
+          stale: activeWorkspaceIdRef.current !== targetWid,
+          data,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          workspaceId: targetWid,
+          stale: activeWorkspaceIdRef.current !== targetWid,
           error: err instanceof Error ? err.message : 'Failed to save SMTP settings.',
         };
       } finally {
         setIsSyncing(false);
       }
     },
-    [activeWorkspaceId]
+    []
   );
 
   const testWorkspaceSmtpSettings = useCallback(
-    async (payload: {
-      mode: 'verify' | 'send_test';
-      recipientEmail?: string;
-      draftConfig?: {
-        host: string;
-        port: number;
-        encryption: SmtpEncryptionMode;
-        username?: string;
-        password?: string;
-        senderName: string;
-        senderEmail: string;
-      };
-    }): Promise<{
+    async (
+      payload: {
+        mode: 'verify' | 'send_test';
+        recipientEmail?: string;
+        draftConfig?: {
+          host: string;
+          port: number;
+          encryption: SmtpEncryptionMode;
+          username?: string;
+          password?: string;
+          senderName: string;
+          senderEmail: string;
+        };
+      },
+      workspaceId?: string
+    ): Promise<{
       ok: boolean;
+      workspaceId?: string;
+      stale?: boolean;
       serverBanner?: string;
       latencyMs?: number;
       recipientEmail?: string;
       messageId?: string;
       error?: string;
     }> => {
-      if (!activeWorkspaceId) return { ok: false, error: 'No active workspace.' };
+      const targetWid = workspaceId ?? activeWorkspaceIdRef.current;
+      if (!targetWid) return { ok: false, error: 'No active workspace.' };
+      if (workspaceId && activeWorkspaceIdRef.current && workspaceId !== activeWorkspaceIdRef.current) {
+        return {
+          ok: false,
+          workspaceId: targetWid,
+          stale: true,
+          error: 'Active workspace changed before testing SMTP settings.',
+        };
+      }
       try {
         setIsSyncing(true);
-        const res = await subVaultRepository.testSmtpSettings(activeWorkspaceId, payload);
+        const res = await subVaultRepository.testSmtpSettings(targetWid, payload);
         return {
           ok: true,
+          workspaceId: targetWid,
+          stale: activeWorkspaceIdRef.current !== targetWid,
           serverBanner: res.serverBanner,
           latencyMs: res.latencyMs,
           recipientEmail: res.recipientEmail,
@@ -1361,13 +1519,15 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       } catch (err) {
         return {
           ok: false,
+          workspaceId: targetWid,
+          stale: activeWorkspaceIdRef.current !== targetWid,
           error: err instanceof Error ? err.message : 'SMTP connection test failed.',
         };
       } finally {
         setIsSyncing(false);
       }
     },
-    [activeWorkspaceId]
+    []
   );
 
   const requestPasswordReset = useCallback(

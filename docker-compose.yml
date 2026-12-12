@@ -23,7 +23,7 @@ services:
       - internal_net
 
   minio:
-    image: minio/minio:latest
+    image: pgsty/silo:RELEASE.2026-12-07T07-00-00Z
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
