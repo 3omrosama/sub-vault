@@ -30,6 +30,7 @@ import {
 import { getTodayISO } from '../utils/calculations';
 import {
   createDefaultSmtpFormState,
+  executeGuardedSmtpAction,
   isSmtpOperationCurrent,
   SmtpFormState,
   smtpFormStateFromDto,
@@ -66,8 +67,11 @@ export const SettingsPage: React.FC = () => {
 
   const activeWorkspaceIdRef = useRef<string | null>(activeWorkspaceId);
   activeWorkspaceIdRef.current = activeWorkspaceId;
+  const isMountedRef = useRef(true);
   const smtpLoadSeqRef = useRef(0);
   const smtpActionSeqRef = useRef(0);
+  const smtpActionBusyRef = useRef(false);
+  const smtpLoadingRef = useRef<boolean>(Boolean(canManageSmtp && activeWorkspaceId));
   const prevAuthEmailRef = useRef(authUser?.email || '');
 
   const [renderedWorkspaceKey, setRenderedWorkspaceKey] = useState<string>(workspaceSmtpKey);
@@ -85,6 +89,20 @@ export const SettingsPage: React.FC = () => {
     type: 'success' | 'error';
     msg: string;
   } | null>(null);
+
+  const isAnySmtpActionRunning = smtpSaving || smtpTesting || smtpSendingTest;
+  const isSmtpControlsDisabled = isAnySmtpActionRunning || smtpLoading;
+  smtpLoadingRef.current = smtpLoading;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      smtpActionBusyRef.current = false;
+      smtpActionSeqRef.current += 1;
+      smtpLoadSeqRef.current += 1;
+    };
+  }, []);
 
   // Immediately clear prior workspace SMTP state synchronously before painting a new workspace
   if (renderedWorkspaceKey !== workspaceSmtpKey) {
@@ -112,6 +130,7 @@ export const SettingsPage: React.FC = () => {
     const targetWorkspaceId = activeWorkspaceId;
     const seq = ++smtpLoadSeqRef.current;
     smtpActionSeqRef.current += 1;
+    smtpActionBusyRef.current = false;
 
     setSmtpForm(createDefaultSmtpFormState());
     setSmtpFeedback(null);
@@ -121,36 +140,69 @@ export const SettingsPage: React.FC = () => {
     setSmtpSendingTest(false);
 
     if (!canManageSmtp || !targetWorkspaceId) {
+      smtpLoadingRef.current = false;
       setSmtpLoading(false);
       return () => {
         cancelled = true;
       };
     }
 
+    smtpLoadingRef.current = true;
     setSmtpLoading(true);
 
     (async () => {
-      const res = await getWorkspaceSmtpSettings(targetWorkspaceId);
-      if (
-        cancelled ||
-        res.stale ||
-        !isSmtpOperationCurrent({
-          targetWorkspaceId,
-          activeWorkspaceId: activeWorkspaceIdRef.current,
-          requestSeq: seq,
-          currentSeq: smtpLoadSeqRef.current,
-        })
-      ) {
-        return;
-      }
+      try {
+        const res = await getWorkspaceSmtpSettings(targetWorkspaceId);
+        if (
+          cancelled ||
+          !isMountedRef.current ||
+          res.stale ||
+          !isSmtpOperationCurrent({
+            targetWorkspaceId,
+            activeWorkspaceId: activeWorkspaceIdRef.current,
+            requestSeq: seq,
+            currentSeq: smtpLoadSeqRef.current,
+          })
+        ) {
+          return;
+        }
 
-      setSmtpLoading(false);
-      if (res.ok && res.data) {
-        setSmtpForm(smtpFormStateFromDto(res.data));
-        setSmtpLoadError(null);
-      } else {
+        if (res.ok && res.data) {
+          setSmtpForm(smtpFormStateFromDto(res.data));
+          setSmtpLoadError(null);
+        } else {
+          setSmtpForm(createDefaultSmtpFormState());
+          setSmtpLoadError(res.error || 'Failed to load SMTP settings.');
+        }
+      } catch (err) {
+        if (
+          cancelled ||
+          !isMountedRef.current ||
+          !isSmtpOperationCurrent({
+            targetWorkspaceId,
+            activeWorkspaceId: activeWorkspaceIdRef.current,
+            requestSeq: seq,
+            currentSeq: smtpLoadSeqRef.current,
+          })
+        ) {
+          return;
+        }
         setSmtpForm(createDefaultSmtpFormState());
-        setSmtpLoadError(res.error || 'Failed to load SMTP settings.');
+        setSmtpLoadError(err instanceof Error ? err.message : 'Failed to load SMTP settings.');
+      } finally {
+        if (
+          !cancelled &&
+          isMountedRef.current &&
+          isSmtpOperationCurrent({
+            targetWorkspaceId,
+            activeWorkspaceId: activeWorkspaceIdRef.current,
+            requestSeq: seq,
+            currentSeq: smtpLoadSeqRef.current,
+          })
+        ) {
+          smtpLoadingRef.current = false;
+          setSmtpLoading(false);
+        }
       }
     })();
 
@@ -242,7 +294,15 @@ export const SettingsPage: React.FC = () => {
   const handleSaveSmtp = async (e: React.FormEvent) => {
     e.preventDefault();
     const targetWorkspaceId = activeWorkspaceIdRef.current;
-    if (!targetWorkspaceId || !canManageSmtp || smtpLoading) return;
+    if (
+      !targetWorkspaceId ||
+      !canManageSmtp ||
+      smtpLoadingRef.current ||
+      isSmtpControlsDisabled ||
+      smtpActionBusyRef.current
+    ) {
+      return;
+    }
 
     const parsedPort = Number.parseInt(smtpForm.port, 10);
     if (!smtpForm.host.trim() || !smtpForm.senderEmail.trim() || Number.isNaN(parsedPort)) {
@@ -253,52 +313,63 @@ export const SettingsPage: React.FC = () => {
       return;
     }
 
-    const actionSeq = ++smtpActionSeqRef.current;
-    setSmtpSaving(true);
     setSmtpFeedback(null);
-    const res = await saveWorkspaceSmtpSettings(
-      {
-        isEnabled: smtpForm.isEnabled,
-        host: smtpForm.host.trim(),
-        port: parsedPort,
-        encryption: smtpForm.encryption,
-        username: smtpForm.username.trim(),
-        password: smtpForm.password.trim() || undefined,
-        senderName: smtpForm.senderName.trim() || 'SubVault Alerts',
-        senderEmail: smtpForm.senderEmail.trim(),
+    await executeGuardedSmtpAction({
+      targetWorkspaceId,
+      canManageSmtp,
+      isLoading: smtpLoadingRef.current,
+      isAnyActionRunning: isAnySmtpActionRunning,
+      busyRef: smtpActionBusyRef,
+      seqRef: smtpActionSeqRef,
+      getActiveWorkspaceId: () => activeWorkspaceIdRef.current,
+      isMounted: () => isMountedRef.current,
+      setActionLoading: setSmtpSaving,
+      run: (wid) =>
+        saveWorkspaceSmtpSettings(
+          {
+            isEnabled: smtpForm.isEnabled,
+            host: smtpForm.host.trim(),
+            port: parsedPort,
+            encryption: smtpForm.encryption,
+            username: smtpForm.username.trim(),
+            password: smtpForm.password.trim() || undefined,
+            senderName: smtpForm.senderName.trim() || 'SubVault Alerts',
+            senderEmail: smtpForm.senderEmail.trim(),
+          },
+          wid
+        ),
+      onResult: (res) => {
+        if (res.ok && res.data) {
+          setSmtpForm(smtpFormStateFromDto(res.data));
+          setSmtpFeedback({ type: 'success', msg: t.smtp.smtpSavedToast });
+          showToast('success', t.smtp.smtpSavedToast);
+        } else {
+          setSmtpFeedback({
+            type: 'error',
+            msg: res.error || 'Failed to save SMTP configuration.',
+          });
+        }
       },
-      targetWorkspaceId
-    );
-
-    if (
-      res.stale ||
-      !isSmtpOperationCurrent({
-        targetWorkspaceId,
-        activeWorkspaceId: activeWorkspaceIdRef.current,
-        requestSeq: actionSeq,
-        currentSeq: smtpActionSeqRef.current,
-      })
-    ) {
-      return;
-    }
-
-    setSmtpSaving(false);
-
-    if (res.ok && res.data) {
-      setSmtpForm(smtpFormStateFromDto(res.data));
-      setSmtpFeedback({ type: 'success', msg: t.smtp.smtpSavedToast });
-      showToast('success', t.smtp.smtpSavedToast);
-    } else {
-      setSmtpFeedback({
-        type: 'error',
-        msg: res.error || 'Failed to save SMTP configuration.',
-      });
-    }
+      onUnexpectedError: (err) => {
+        setSmtpFeedback({
+          type: 'error',
+          msg: err instanceof Error ? err.message : 'Failed to save SMTP configuration.',
+        });
+      },
+    });
   };
 
   const handleTestSmtpConnection = async () => {
     const targetWorkspaceId = activeWorkspaceIdRef.current;
-    if (!targetWorkspaceId || !canManageSmtp || smtpLoading) return;
+    if (
+      !targetWorkspaceId ||
+      !canManageSmtp ||
+      smtpLoadingRef.current ||
+      isSmtpControlsDisabled ||
+      smtpActionBusyRef.current
+    ) {
+      return;
+    }
 
     const parsedPort = Number.parseInt(smtpForm.port, 10);
     if (!smtpForm.host.trim() || !smtpForm.senderEmail.trim() || Number.isNaN(parsedPort)) {
@@ -309,55 +380,66 @@ export const SettingsPage: React.FC = () => {
       return;
     }
 
-    const actionSeq = ++smtpActionSeqRef.current;
-    setSmtpTesting(true);
     setSmtpFeedback(null);
-    const res = await testWorkspaceSmtpSettings(
-      {
-        mode: 'verify',
-        draftConfig: {
-          host: smtpForm.host.trim(),
-          port: parsedPort,
-          encryption: smtpForm.encryption,
-          username: smtpForm.username.trim() || undefined,
-          password: smtpForm.password.trim() || undefined,
-          senderName: smtpForm.senderName.trim() || 'SubVault Alerts',
-          senderEmail: smtpForm.senderEmail.trim(),
-        },
+    await executeGuardedSmtpAction({
+      targetWorkspaceId,
+      canManageSmtp,
+      isLoading: smtpLoadingRef.current,
+      isAnyActionRunning: isAnySmtpActionRunning,
+      busyRef: smtpActionBusyRef,
+      seqRef: smtpActionSeqRef,
+      getActiveWorkspaceId: () => activeWorkspaceIdRef.current,
+      isMounted: () => isMountedRef.current,
+      setActionLoading: setSmtpTesting,
+      run: (wid) =>
+        testWorkspaceSmtpSettings(
+          {
+            mode: 'verify',
+            draftConfig: {
+              host: smtpForm.host.trim(),
+              port: parsedPort,
+              encryption: smtpForm.encryption,
+              username: smtpForm.username.trim() || undefined,
+              password: smtpForm.password.trim() || undefined,
+              senderName: smtpForm.senderName.trim() || 'SubVault Alerts',
+              senderEmail: smtpForm.senderEmail.trim(),
+            },
+          },
+          wid
+        ),
+      onResult: (res) => {
+        if (res.ok) {
+          setSmtpFeedback({
+            type: 'success',
+            msg: `${t.smtp.testVerifySuccess}${res.latencyMs !== undefined ? ` (${res.latencyMs} ms)` : ''}.`,
+          });
+        } else {
+          setSmtpFeedback({
+            type: 'error',
+            msg: res.error || 'SMTP connection verification failed.',
+          });
+        }
       },
-      targetWorkspaceId
-    );
-
-    if (
-      res.stale ||
-      !isSmtpOperationCurrent({
-        targetWorkspaceId,
-        activeWorkspaceId: activeWorkspaceIdRef.current,
-        requestSeq: actionSeq,
-        currentSeq: smtpActionSeqRef.current,
-      })
-    ) {
-      return;
-    }
-
-    setSmtpTesting(false);
-
-    if (res.ok) {
-      setSmtpFeedback({
-        type: 'success',
-        msg: `${t.smtp.testVerifySuccess}${res.latencyMs !== undefined ? ` (${res.latencyMs} ms)` : ''}.`,
-      });
-    } else {
-      setSmtpFeedback({
-        type: 'error',
-        msg: res.error || 'SMTP connection verification failed.',
-      });
-    }
+      onUnexpectedError: (err) => {
+        setSmtpFeedback({
+          type: 'error',
+          msg: err instanceof Error ? err.message : 'SMTP connection verification failed.',
+        });
+      },
+    });
   };
 
   const handleSendTestEmail = async () => {
     const targetWorkspaceId = activeWorkspaceIdRef.current;
-    if (!targetWorkspaceId || !canManageSmtp || smtpLoading) return;
+    if (
+      !targetWorkspaceId ||
+      !canManageSmtp ||
+      smtpLoadingRef.current ||
+      isSmtpControlsDisabled ||
+      smtpActionBusyRef.current
+    ) {
+      return;
+    }
 
     const parsedPort = Number.parseInt(smtpForm.port, 10);
     const recipient = testRecipientEmail.trim();
@@ -369,51 +451,54 @@ export const SettingsPage: React.FC = () => {
       return;
     }
 
-    const actionSeq = ++smtpActionSeqRef.current;
-    setSmtpSendingTest(true);
     setSmtpFeedback(null);
-    const res = await testWorkspaceSmtpSettings(
-      {
-        mode: 'send_test',
-        recipientEmail: recipient,
-        draftConfig: {
-          host: smtpForm.host.trim(),
-          port: parsedPort || 587,
-          encryption: smtpForm.encryption,
-          username: smtpForm.username.trim() || undefined,
-          password: smtpForm.password.trim() || undefined,
-          senderName: smtpForm.senderName.trim() || 'SubVault Alerts',
-          senderEmail: smtpForm.senderEmail.trim(),
-        },
+    await executeGuardedSmtpAction({
+      targetWorkspaceId,
+      canManageSmtp,
+      isLoading: smtpLoadingRef.current,
+      isAnyActionRunning: isAnySmtpActionRunning,
+      busyRef: smtpActionBusyRef,
+      seqRef: smtpActionSeqRef,
+      getActiveWorkspaceId: () => activeWorkspaceIdRef.current,
+      isMounted: () => isMountedRef.current,
+      setActionLoading: setSmtpSendingTest,
+      run: (wid) =>
+        testWorkspaceSmtpSettings(
+          {
+            mode: 'send_test',
+            recipientEmail: recipient,
+            draftConfig: {
+              host: smtpForm.host.trim(),
+              port: parsedPort || 587,
+              encryption: smtpForm.encryption,
+              username: smtpForm.username.trim() || undefined,
+              password: smtpForm.password.trim() || undefined,
+              senderName: smtpForm.senderName.trim() || 'SubVault Alerts',
+              senderEmail: smtpForm.senderEmail.trim(),
+            },
+          },
+          wid
+        ),
+      onResult: (res) => {
+        if (res.ok) {
+          setSmtpFeedback({
+            type: 'success',
+            msg: `${t.smtp.testEmailSuccess} ${recipient}`,
+          });
+        } else {
+          setSmtpFeedback({
+            type: 'error',
+            msg: res.error || 'Failed to send test email.',
+          });
+        }
       },
-      targetWorkspaceId
-    );
-
-    if (
-      res.stale ||
-      !isSmtpOperationCurrent({
-        targetWorkspaceId,
-        activeWorkspaceId: activeWorkspaceIdRef.current,
-        requestSeq: actionSeq,
-        currentSeq: smtpActionSeqRef.current,
-      })
-    ) {
-      return;
-    }
-
-    setSmtpSendingTest(false);
-
-    if (res.ok) {
-      setSmtpFeedback({
-        type: 'success',
-        msg: `${t.smtp.testEmailSuccess} ${recipient}`,
-      });
-    } else {
-      setSmtpFeedback({
-        type: 'error',
-        msg: res.error || 'Failed to send test email.',
-      });
-    }
+      onUnexpectedError: (err) => {
+        setSmtpFeedback({
+          type: 'error',
+          msg: err instanceof Error ? err.message : 'Failed to send test email.',
+        });
+      },
+    });
   };
 
   const inputClass =
@@ -820,7 +905,7 @@ export const SettingsPage: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={smtpTesting || smtpSaving || smtpLoading}
+                  disabled={isSmtpControlsDisabled}
                   onClick={handleTestSmtpConnection}
                   className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#1B1B21] px-3.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:border-[#8B5CF6]/50 disabled:opacity-60 transition-colors"
                 >
@@ -844,9 +929,7 @@ export const SettingsPage: React.FC = () => {
                   />
                   <button
                     type="button"
-                    disabled={
-                      smtpSendingTest || smtpSaving || smtpLoading || !testRecipientEmail.trim()
-                    }
+                    disabled={isSmtpControlsDisabled || !testRecipientEmail.trim()}
                     onClick={handleSendTestEmail}
                     className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#1B1B21] px-3.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:border-[#8B5CF6]/50 disabled:opacity-60 transition-colors whitespace-nowrap"
                   >
@@ -864,7 +947,7 @@ export const SettingsPage: React.FC = () => {
 
               <button
                 type="submit"
-                disabled={smtpSaving || smtpLoading}
+                disabled={isSmtpControlsDisabled}
                 className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl bg-[#7C3AED] px-5 text-xs font-semibold text-white hover:bg-[#6D28D9] disabled:opacity-60 transition-colors whitespace-nowrap"
               >
                 {smtpSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}

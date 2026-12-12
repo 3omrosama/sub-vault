@@ -301,8 +301,6 @@ export const SubVaultProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [editingSubscription, setEditingSubscription] = useState<Subscription | null>(null);
   const [inspectedSubscriptionId, setInspectedSubscriptionId] = useState<string | null>(null);
 
-  const activeModuleRef = useRef<NavModuleId>(activeModule);
-  activeModuleRef.current = activeModule;
   const activeWorkspaceIdRef = useRef<string | null>(activeWorkspaceId);
   activeWorkspaceIdRef.current = activeWorkspaceId;
   const workspaceSwitchSeqRef = useRef(0);

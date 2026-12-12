@@ -18,6 +18,8 @@ type NavigationModule = {
   ) => string;
 };
 
+type SmtpActionOutcome = { started: false } | { started: true; stale: boolean };
+
 type SmtpFormStateModule = {
   createDefaultSmtpFormState: () => {
     configured: boolean;
@@ -49,6 +51,20 @@ type SmtpFormStateModule = {
     requestSeq: number;
     currentSeq: number;
   }) => boolean;
+  executeGuardedSmtpAction: <TRes extends { stale?: boolean }>(ctx: {
+    targetWorkspaceId: string | null | undefined;
+    canManageSmtp: boolean;
+    isLoading: boolean;
+    isAnyActionRunning: boolean;
+    busyRef: { current: boolean };
+    seqRef: { current: number };
+    getActiveWorkspaceId: () => string | null | undefined;
+    isMounted: () => boolean;
+    setActionLoading: (loading: boolean) => void;
+    run: (workspaceId: string) => Promise<TRes>;
+    onResult: (res: TRes) => void;
+    onUnexpectedError?: (err: unknown) => void;
+  }) => Promise<SmtpActionOutcome>;
 };
 
 async function loadNavigationUtils(): Promise<NavigationModule> {
@@ -59,6 +75,16 @@ async function loadNavigationUtils(): Promise<NavigationModule> {
 async function loadSmtpFormStateUtils(): Promise<SmtpFormStateModule> {
   const fileUrl = pathToFileURL(path.join(repoRoot, 'src/utils/smtpFormState.ts')).href;
   return (await import(fileUrl)) as SmtpFormStateModule;
+}
+
+function createDeferred<T>() {
+  let resolve!: (val: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 describe('URL ?page= navigation persistence & validation', () => {
@@ -270,19 +296,331 @@ describe('Workspace SMTP form state isolation & async race protection', () => {
     const settingsCode = fs.readFileSync(path.join(repoRoot, 'src/pages/SettingsPage.tsx'), 'utf8');
     const ctxCode = fs.readFileSync(path.join(repoRoot, 'src/context/SubVaultContext.tsx'), 'utf8');
 
-    // Synchronous render reset + keyed form + race guard in SettingsPage
+    // Synchronous render reset + keyed form + unified disable & concurrency guards in SettingsPage
     expect(settingsCode).toContain('if (renderedWorkspaceKey !== workspaceSmtpKey)');
     expect(settingsCode).toContain('<form key={workspaceSmtpKey} onSubmit={handleSaveSmtp}');
-    expect(settingsCode).toContain('getWorkspaceSmtpSettings(targetWorkspaceId)');
-    expect(settingsCode).toContain('saveWorkspaceSmtpSettings(');
-    expect(settingsCode).toContain('testWorkspaceSmtpSettings(');
-    expect(settingsCode).toContain('isSmtpOperationCurrent({');
+    expect(settingsCode).toContain('const isAnySmtpActionRunning = smtpSaving || smtpTesting || smtpSendingTest;');
+    expect(settingsCode).toContain('const isSmtpControlsDisabled = isAnySmtpActionRunning || smtpLoading;');
+    expect(settingsCode).toContain('disabled={isSmtpControlsDisabled}');
+    expect(settingsCode).toContain('disabled={isSmtpControlsDisabled || !testRecipientEmail.trim()}');
+    expect(settingsCode).toContain('executeGuardedSmtpAction({');
     expect(settingsCode).toContain('smtpLoadError');
     expect(settingsCode).toContain('!canManageSmtp');
 
-    // Context locks each SMTP call to targetWid and flags stale cross-workspace completions
+    // Context locks each SMTP call to targetWid, flags stale completions, and removes unused activeModuleRef
     expect(ctxCode).toContain('const targetWid = workspaceId ?? activeWorkspaceIdRef.current;');
     expect(ctxCode).toContain('stale: activeWorkspaceIdRef.current !== targetWid');
     expect(ctxCode).toContain('workspaceSwitchSeqRef.current !== seq');
+    expect(ctxCode).not.toContain('activeModuleRef');
+  });
+
+  it('prevents Save SMTP while Test Connection is running and recovers loading state on completion', async () => {
+    const smtp = await loadSmtpFormStateUtils();
+    let activeWorkspaceId = 'ws-a';
+    let smtpLoading = false;
+    let smtpTesting = false;
+    let smtpSaving = false;
+    let smtpSendingTest = false;
+    const busyRef = { current: false };
+    const seqRef = { current: 0 };
+
+    const verifyDeferred = createDeferred<{ ok: boolean; latencyMs?: number; stale?: boolean }>();
+    let verifyCalls = 0;
+    let saveCalls = 0;
+    const feedbackLog: string[] = [];
+
+    const verifyPromise = smtp.executeGuardedSmtpAction({
+      targetWorkspaceId: activeWorkspaceId,
+      canManageSmtp: true,
+      isLoading: smtpLoading,
+      isAnyActionRunning: smtpSaving || smtpTesting || smtpSendingTest,
+      busyRef,
+      seqRef,
+      getActiveWorkspaceId: () => activeWorkspaceId,
+      isMounted: () => true,
+      setActionLoading: (v) => {
+        smtpTesting = v;
+      },
+      run: () => {
+        verifyCalls += 1;
+        return verifyDeferred.promise;
+      },
+      onResult: (res) => {
+        feedbackLog.push(res.ok ? 'verify_ok' : 'verify_err');
+      },
+    });
+
+    expect(smtpTesting).toBe(true);
+    expect(busyRef.current).toBe(true);
+
+    // Attempt Save SMTP while Test Connection is running (even before/with state re-render)
+    const blockedSave = await smtp.executeGuardedSmtpAction({
+      targetWorkspaceId: activeWorkspaceId,
+      canManageSmtp: true,
+      isLoading: smtpLoading,
+      isAnyActionRunning: smtpSaving || smtpTesting || smtpSendingTest,
+      busyRef,
+      seqRef,
+      getActiveWorkspaceId: () => activeWorkspaceId,
+      isMounted: () => true,
+      setActionLoading: (v) => {
+        smtpSaving = v;
+      },
+      run: async (): Promise<{ ok: boolean; stale?: boolean }> => {
+        saveCalls += 1;
+        return { ok: true };
+      },
+      onResult: () => {
+        feedbackLog.push('save_ok');
+      },
+    });
+
+    expect(blockedSave).toEqual({ started: false });
+    expect(saveCalls).toBe(0);
+    expect(smtpSaving).toBe(false);
+    expect(smtpTesting).toBe(true);
+
+    verifyDeferred.resolve({ ok: true, latencyMs: 42 });
+    const verifyOutcome = await verifyPromise;
+
+    expect(verifyOutcome).toEqual({ started: true, stale: false });
+    expect(verifyCalls).toBe(1);
+    expect(smtpTesting).toBe(false);
+    expect(busyRef.current).toBe(false);
+    expect(feedbackLog).toEqual(['verify_ok']);
+  });
+
+  it('prevents Test Connection while Send Test Email is running (including synchronous programmatic triggers)', async () => {
+    const smtp = await loadSmtpFormStateUtils();
+    let smtpTesting = false;
+    let smtpSaving = false;
+    let smtpSendingTest = false;
+    const busyRef = { current: false };
+    const seqRef = { current: 0 };
+
+    const sendDeferred = createDeferred<{ ok: boolean; error?: string; stale?: boolean }>();
+    let sendCalls = 0;
+    let verifyCalls = 0;
+
+    const sendPromise = smtp.executeGuardedSmtpAction({
+      targetWorkspaceId: 'ws-a',
+      canManageSmtp: true,
+      isLoading: false,
+      isAnyActionRunning: false,
+      busyRef,
+      seqRef,
+      getActiveWorkspaceId: () => 'ws-a',
+      isMounted: () => true,
+      setActionLoading: (v) => {
+        smtpSendingTest = v;
+      },
+      run: () => {
+        sendCalls += 1;
+        return sendDeferred.promise;
+      },
+      onResult: () => {},
+    });
+
+    // Simulate programmatic call even if isAnyActionRunning wasn't re-rendered yet; busyRef still blocks
+    const blockedVerify = await smtp.executeGuardedSmtpAction({
+      targetWorkspaceId: 'ws-a',
+      canManageSmtp: true,
+      isLoading: false,
+      isAnyActionRunning: false,
+      busyRef,
+      seqRef,
+      getActiveWorkspaceId: () => 'ws-a',
+      isMounted: () => true,
+      setActionLoading: (v) => {
+        smtpTesting = v;
+      },
+      run: async (): Promise<{ ok: boolean; stale?: boolean }> => {
+        verifyCalls += 1;
+        return { ok: true };
+      },
+      onResult: () => {},
+    });
+
+    expect(blockedVerify).toEqual({ started: false });
+    expect(verifyCalls).toBe(0);
+    expect(smtpTesting).toBe(false);
+    expect(smtpSendingTest).toBe(true);
+
+    sendDeferred.resolve({ ok: false, error: 'SMTP timeout' });
+    const sendOutcome = await sendPromise;
+
+    expect(sendOutcome).toEqual({ started: true, stale: false });
+    expect(sendCalls).toBe(1);
+    expect(smtpSendingTest).toBe(false);
+    expect(busyRef.current).toBe(false);
+  });
+
+  it('recovers loading state after failures/throws/stale responses/unmount and isolates workspace switches', async () => {
+    const smtp = await loadSmtpFormStateUtils();
+
+    // 1. Unexpected thrown rejection recovers loading state & invokes error callback
+    let savingFlag = false;
+    const busyRef = { current: false };
+    const seqRef = { current: 0 };
+    const errors: string[] = [];
+
+    const throwOutcome = await smtp.executeGuardedSmtpAction({
+      targetWorkspaceId: 'ws-a',
+      canManageSmtp: true,
+      isLoading: false,
+      isAnyActionRunning: false,
+      busyRef,
+      seqRef,
+      getActiveWorkspaceId: () => 'ws-a',
+      isMounted: () => true,
+      setActionLoading: (v) => {
+        savingFlag = v;
+      },
+      run: async () => {
+        throw new Error('Network dropped');
+      },
+      onResult: () => {},
+      onUnexpectedError: (err) => {
+        errors.push(err instanceof Error ? err.message : 'unknown');
+      },
+    });
+
+    expect(throwOutcome).toEqual({ started: true, stale: false });
+    expect(savingFlag).toBe(false);
+    expect(busyRef.current).toBe(false);
+    expect(errors).toEqual(['Network dropped']);
+
+    // 2. Same-workspace stale response skips UI update but still recovers loading state
+    let testingFlag = false;
+    let resultApplied = false;
+    const staleOutcome = await smtp.executeGuardedSmtpAction({
+      targetWorkspaceId: 'ws-a',
+      canManageSmtp: true,
+      isLoading: false,
+      isAnyActionRunning: false,
+      busyRef,
+      seqRef,
+      getActiveWorkspaceId: () => 'ws-a',
+      isMounted: () => true,
+      setActionLoading: (v) => {
+        testingFlag = v;
+      },
+      run: async () => ({ ok: true, stale: true }),
+      onResult: () => {
+        resultApplied = true;
+      },
+    });
+
+    expect(staleOutcome).toEqual({ started: true, stale: true });
+    expect(resultApplied).toBe(false);
+    expect(testingFlag).toBe(false);
+    expect(busyRef.current).toBe(false);
+
+    // 3. Workspace switch while ws-a action is in flight resets ws-b cleanly and prevents ws-a from overwriting ws-b
+    let activeWorkspaceId = 'ws-a';
+    let wsAFeed: string | null = null;
+    let wsBFeed: string | null = null;
+    let wsTesting = false;
+    let wsSaving = false;
+    const wsADeferred = createDeferred<{ ok: boolean; stale?: boolean }>();
+    const wsBDeferred = createDeferred<{ ok: boolean; stale?: boolean }>();
+
+    const wsAPromise = smtp.executeGuardedSmtpAction({
+      targetWorkspaceId: 'ws-a',
+      canManageSmtp: true,
+      isLoading: false,
+      isAnyActionRunning: false,
+      busyRef,
+      seqRef,
+      getActiveWorkspaceId: () => activeWorkspaceId,
+      isMounted: () => true,
+      setActionLoading: (v) => {
+        wsTesting = v;
+      },
+      run: () => wsADeferred.promise,
+      onResult: () => {
+        wsAFeed = 'ws-a-done';
+      },
+    });
+
+    expect(wsTesting).toBe(true);
+
+    // Switch to ws-b (SettingsPage workspace transition resets state & advances seqRef)
+    activeWorkspaceId = 'ws-b';
+    seqRef.current += 1;
+    busyRef.current = false;
+    wsTesting = false;
+    wsSaving = false;
+
+    // Start action in ws-b while ws-a is still pending
+    const wsBPromise = smtp.executeGuardedSmtpAction({
+      targetWorkspaceId: 'ws-b',
+      canManageSmtp: true,
+      isLoading: false,
+      isAnyActionRunning: false,
+      busyRef,
+      seqRef,
+      getActiveWorkspaceId: () => activeWorkspaceId,
+      isMounted: () => true,
+      setActionLoading: (v) => {
+        wsSaving = v;
+      },
+      run: () => wsBDeferred.promise,
+      onResult: () => {
+        wsBFeed = 'ws-b-done';
+      },
+    });
+
+    expect(wsSaving).toBe(true);
+    expect(busyRef.current).toBe(true);
+
+    // Old ws-a resolves now: must NOT update UI and must NOT clear ws-b's active busyRef/loading
+    wsADeferred.resolve({ ok: true });
+    const wsAOutcome = await wsAPromise;
+    expect(wsAOutcome).toEqual({ started: true, stale: true });
+    expect(wsAFeed).toBeNull();
+    expect(wsTesting).toBe(false);
+    expect(wsSaving).toBe(true);
+    expect(busyRef.current).toBe(true);
+
+    // ws-b resolves: applies result and cleans up ws-b loading state
+    wsBDeferred.resolve({ ok: true });
+    const wsBOutcome = await wsBPromise;
+    expect(wsBOutcome).toEqual({ started: true, stale: false });
+    expect(wsBFeed).toBe('ws-b-done');
+    expect(wsSaving).toBe(false);
+    expect(busyRef.current).toBe(false);
+
+    // 4. Component unmount while action is running skips setState after unmount
+    let mounted = true;
+    let unmountLoadingCalls = 0;
+    const unmountDeferred = createDeferred<{ ok: boolean; stale?: boolean }>();
+    const unmountPromise = smtp.executeGuardedSmtpAction({
+      targetWorkspaceId: 'ws-b',
+      canManageSmtp: true,
+      isLoading: false,
+      isAnyActionRunning: false,
+      busyRef,
+      seqRef,
+      getActiveWorkspaceId: () => activeWorkspaceId,
+      isMounted: () => mounted,
+      setActionLoading: () => {
+        unmountLoadingCalls += 1;
+      },
+      run: () => unmountDeferred.promise,
+      onResult: () => {
+        throw new Error('Should not run after unmount');
+      },
+    });
+
+    expect(unmountLoadingCalls).toBe(1); // setActionLoading(true)
+    mounted = false;
+    seqRef.current += 1;
+    busyRef.current = false;
+
+    unmountDeferred.resolve({ ok: true });
+    const unmountOutcome = await unmountPromise;
+    expect(unmountOutcome).toEqual({ started: true, stale: true });
+    expect(unmountLoadingCalls).toBe(1); // Never called setActionLoading(false) after unmount
   });
 });
