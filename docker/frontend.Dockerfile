@@ -14,6 +14,8 @@ RUN npm run build
 FROM nginx:1.27-alpine AS production
 
 COPY docker/nginx/default.conf /etc/nginx/conf.d/default.conf
+COPY docker/nginx/15-configure-trusted-proxies.sh /docker-entrypoint.d/15-configure-trusted-proxies.sh
+RUN chmod +x /docker-entrypoint.d/15-configure-trusted-proxies.sh
 COPY --from=builder /app/dist /usr/share/nginx/html
 
 EXPOSE 80

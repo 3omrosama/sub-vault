@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import dotenv from 'dotenv';
 import { z } from 'zod';
+import {
+  DEFAULT_TRUSTED_PROXY_CIDRS,
+  extractHttpOrigin,
+  validateTrustedProxyCidrs,
+} from '../middleware/origin.js';
 
 dotenv.config();
 
@@ -104,12 +109,44 @@ const envSchema = z
     PORT: z.coerce.number().int().min(1).max(65535).default(4000),
     HOST: z.string().min(1).default('127.0.0.1'),
     TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(2),
+    TRUSTED_PROXY_CIDRS: z
+      .string()
+      .default(DEFAULT_TRUSTED_PROXY_CIDRS)
+      .superRefine((val, ctx) => {
+        const errorMsg = validateTrustedProxyCidrs(val);
+        if (errorMsg) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: errorMsg,
+          });
+        }
+      }),
     CORS_ORIGIN: z
       .string()
-      .min(1)
-      .default('http://localhost:3000')
-      .refine((val) => val.trim() !== '*', {
-        message: 'CORS_ORIGIN must not be wildcard "*" for authenticated API security.',
+      .default('')
+      .transform((val) => val.trim())
+      .superRefine((val, ctx) => {
+        if (!val) return;
+        const entries = val
+          .split(',')
+          .map((o) => o.trim())
+          .filter(Boolean);
+        if (entries.some((o) => o === '*')) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: 'CORS_ORIGIN must not be wildcard "*" for authenticated API security.',
+          });
+          return;
+        }
+        for (const entry of entries) {
+          if (!extractHttpOrigin(entry)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `CORS_ORIGIN contains an invalid origin: "${entry}". Expected http:// or https:// origin.`,
+            });
+            return;
+          }
+        }
       }),
     DATABASE_URL: z
       .string()
@@ -323,13 +360,30 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     resolveEnvOrFile(source, 'VAULT_KEK') ??
     (isProdLike ? undefined : crypto.randomBytes(32).toString('hex'));
 
-  const rawCorsOrigin = source.CORS_ORIGIN?.trim() || 'http://localhost:3000';
+  const rawCorsOrigin = source.CORS_ORIGIN?.trim() ?? '';
   const hasHttpsOrigin = rawCorsOrigin
     .split(',')
     .map((o) => o.trim().toLowerCase())
+    .filter(Boolean)
     .some((o) => o.startsWith('https://'));
 
-  const cookieSecure = parseOptionalBool(source.COOKIE_SECURE, isProdLike && hasHttpsOrigin);
+  const rawPublicAppUrl = source.PUBLIC_APP_URL;
+  const publicAppUrl =
+    rawPublicAppUrl !== undefined &&
+    (rawPublicAppUrl.trim().length > 0 || /[\r\n]/.test(rawPublicAppUrl))
+      ? rawPublicAppUrl
+      : undefined;
+  const hasHttpsPublicUrl = Boolean(publicAppUrl?.trim().toLowerCase().startsWith('https://'));
+
+  const cookieSecure = parseOptionalBool(
+    source.COOKIE_SECURE,
+    isProdLike && (hasHttpsOrigin || hasHttpsPublicUrl)
+  );
+  const trustedProxyCidrs =
+    source.TRUSTED_PROXY_CIDRS !== undefined
+      ? source.TRUSTED_PROXY_CIDRS.trim()
+      : DEFAULT_TRUSTED_PROXY_CIDRS;
+
   const minioUseSsl = parseOptionalBool(source.MINIO_USE_SSL, false);
   const minioAccessKey =
     resolveEnvOrFile(source, 'MINIO_ACCESS_KEY') ?? resolveEnvOrFile(source, 'MINIO_ROOT_USER');
@@ -351,16 +405,11 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
   const systemSmtpSenderName = source.SYSTEM_SMTP_SENDER_NAME?.trim() || undefined;
   const systemSmtpSenderEmail = resolveEnvOrFile(source, 'SYSTEM_SMTP_SENDER_EMAIL')?.toLowerCase();
 
-  const rawPublicAppUrl = source.PUBLIC_APP_URL;
-  const publicAppUrl =
-    rawPublicAppUrl !== undefined &&
-    (rawPublicAppUrl.trim().length > 0 || /[\r\n]/.test(rawPublicAppUrl))
-      ? rawPublicAppUrl
-      : undefined;
-
   const parsed = envSchema.safeParse({
     ...source,
     NODE_ENV: nodeEnv,
+    TRUSTED_PROXY_CIDRS: trustedProxyCidrs,
+    CORS_ORIGIN: rawCorsOrigin,
     DATABASE_URL: databaseUrl,
     MIGRATION_DATABASE_URL: migrationDatabaseUrl,
     DB_APP_USER: dbAppUser,

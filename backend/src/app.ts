@@ -6,6 +6,12 @@ import { pinoHttp } from 'pino-http';
 import type { AppEnv } from './config/env.js';
 import type { DbRuntime } from './db/index.js';
 import { createCsrfMiddleware } from './middleware/csrf.js';
+import {
+  buildAllowedOriginSet,
+  createTrustProxyFn,
+  extractHttpOrigin,
+  isRequestOriginPermitted,
+} from './middleware/origin.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { requestIdMiddleware } from './middleware/requestId.js';
 import { createAdminRouter } from './modules/admin/admin.routes.js';
@@ -35,8 +41,12 @@ export function createApp(deps: { env: AppEnv; dbRuntime: DbRuntime }): Express 
   const httpLogger = createLogger(env.NODE_ENV === 'test' ? 'silent' : env.LOG_LEVEL);
   const storage = createStorageDriver(env);
 
-  // Explicit proxy trust for Nginx -> Express
-  app.set('trust proxy', env.TRUST_PROXY_HOPS);
+  // Explicit proxy trust for Reverse Proxy (e.g., aaPanel -> Edge Nginx -> Express)
+  const trustProxyFn = createTrustProxyFn({
+    trustProxyHops: env.TRUST_PROXY_HOPS,
+    trustedProxyCidrs: env.TRUSTED_PROXY_CIDRS,
+  });
+  app.set('trust proxy', env.TRUST_PROXY_HOPS === 0 ? false : trustProxyFn);
   app.disable('x-powered-by');
 
   app.use(requestIdMiddleware);
@@ -51,23 +61,40 @@ export function createApp(deps: { env: AppEnv; dbRuntime: DbRuntime }): Express 
   const allowedOrigins = env.CORS_ORIGIN.split(',')
     .map((o) => o.trim())
     .filter(Boolean);
+  const allowedOriginSet = buildAllowedOriginSet(allowedOrigins);
 
   app.use(
-    cors({
-      origin: (origin, callback) => {
-        if (!origin) {
-          callback(null, true);
-          return;
-        }
-        if (allowedOrigins.includes(origin)) {
-          callback(null, true);
-          return;
-        }
-        callback(null, false);
-      },
-      credentials: true,
-      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'X-Request-Id'],
+    cors<express.Request>((req, callback) => {
+      const originHeader = req.headers.origin;
+      if (originHeader === undefined) {
+        callback(null, {
+          origin: true,
+          credentials: true,
+          methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+          allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'X-Request-Id'],
+        });
+        return;
+      }
+
+      const requestOrigin = extractHttpOrigin(originHeader);
+      const permitted = isRequestOriginPermitted(req, requestOrigin, {
+        trustProxyHops: env.TRUST_PROXY_HOPS,
+        trustedProxyCidrs: env.TRUSTED_PROXY_CIDRS,
+        trustProxyFn,
+        allowedOriginSet,
+      });
+
+      if (permitted && requestOrigin) {
+        callback(null, {
+          origin: requestOrigin,
+          credentials: true,
+          methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+          allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'X-Request-Id'],
+        });
+        return;
+      }
+
+      callback(null, { origin: false });
     })
   );
 
@@ -85,7 +112,14 @@ export function createApp(deps: { env: AppEnv; dbRuntime: DbRuntime }): Express 
       req.path.endsWith('/attachments') || req.path.endsWith('/import');
     express.json({ limit: isLargePayloadRoute ? '25mb' : '5mb' })(req, res, next);
   });
-  app.use(createCsrfMiddleware(allowedOrigins));
+  app.use(
+    createCsrfMiddleware({
+      allowedOrigins,
+      trustProxyHops: env.TRUST_PROXY_HOPS,
+      trustedProxyCidrs: env.TRUSTED_PROXY_CIDRS,
+      trustProxyFn,
+    })
+  );
 
   // Health & readiness probes
   app.use('/api/v1/health', createHealthRouter(dbRuntime.pool));
