@@ -3,6 +3,7 @@ import {
   AdminSystemSettingsDto,
   AdminUserDto,
   AdminWorkspaceOptionDto,
+  AdminWorkspacesResponse,
   AppSettings,
   AuthUser,
   Category,
@@ -23,6 +24,7 @@ import {
   Subscription,
   SubVaultDatabase,
   SystemSetupStatus,
+  WorkspaceRole,
   WorkspaceSummary,
 } from '../types/subvault';
 import { apiDownloadBlob, apiRequest } from './apiClient';
@@ -156,6 +158,7 @@ export interface ISubVaultRepository {
     publicRegistrationEnabled: boolean;
   }): Promise<AdminSystemSettingsDto>;
   listAdminWorkspaces(): Promise<AdminWorkspaceOptionDto[]>;
+  listAdminWorkspacesWithRbac(): Promise<AdminWorkspacesResponse>;
   listAdminUsers(params: {
     q?: string;
     role?: 'all' | PlatformRole;
@@ -169,8 +172,20 @@ export interface ISubVaultRepository {
       fullName?: string;
       isActive?: boolean;
       platformRole?: PlatformRole;
+      workspaceMemberships?: Array<{ workspaceId: string; role: WorkspaceRole }>;
+      removeWorkspaceIds?: string[];
       reason?: string;
     }
+  ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }>;
+  setAdminUserWorkspaceRole(
+    userId: string,
+    workspaceId: string,
+    role: WorkspaceRole,
+    reason?: string
+  ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }>;
+  removeAdminUserWorkspace(
+    userId: string,
+    workspaceId: string
   ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }>;
   listAdminInvitations(params: {
     q?: string;
@@ -998,8 +1013,12 @@ class RestApiSubVaultRepository implements ISubVaultRepository {
   }
 
   async listAdminWorkspaces(): Promise<AdminWorkspaceOptionDto[]> {
-    const res = await apiRequest<{ items: AdminWorkspaceOptionDto[] }>('/api/v1/admin/workspaces');
+    const res = await this.listAdminWorkspacesWithRbac();
     return res.items;
+  }
+
+  async listAdminWorkspacesWithRbac(): Promise<AdminWorkspacesResponse> {
+    return apiRequest<AdminWorkspacesResponse>('/api/v1/admin/workspaces');
   }
 
   async listAdminUsers(params: {
@@ -1027,6 +1046,8 @@ class RestApiSubVaultRepository implements ISubVaultRepository {
       fullName?: string;
       isActive?: boolean;
       platformRole?: PlatformRole;
+      workspaceMemberships?: Array<{ workspaceId: string; role: WorkspaceRole }>;
+      removeWorkspaceIds?: string[];
       reason?: string;
     }
   ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }> {
@@ -1035,6 +1056,33 @@ class RestApiSubVaultRepository implements ISubVaultRepository {
       {
         method: 'PATCH',
         body: input,
+      }
+    );
+  }
+
+  async setAdminUserWorkspaceRole(
+    userId: string,
+    workspaceId: string,
+    role: WorkspaceRole,
+    reason?: string
+  ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }> {
+    return apiRequest<{ user: AdminUserDto; revokedSessionsCount: number }>(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}/workspaces/${encodeURIComponent(workspaceId)}`,
+      {
+        method: 'PUT',
+        body: { role, ...(reason ? { reason } : {}) },
+      }
+    );
+  }
+
+  async removeAdminUserWorkspace(
+    userId: string,
+    workspaceId: string
+  ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }> {
+    return apiRequest<{ user: AdminUserDto; revokedSessionsCount: number }>(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}/workspaces/${encodeURIComponent(workspaceId)}`,
+      {
+        method: 'DELETE',
       }
     );
   }

@@ -211,6 +211,18 @@ export async function applyAppRolePrivileges(
     );
   }
 
+  // Restrict user_invitations: invitations are revoked via revoked_at, never hard-deleted
+  const userInvitesExists = await client.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_name = 'user_invitations'
+     ) AS exists`
+  );
+  if (userInvitesExists.rows[0]?.exists) {
+    await client.query(`REVOKE DELETE ON TABLE public.user_invitations FROM ${roleIdent}`);
+    await client.query(`GRANT SELECT, INSERT, UPDATE ON TABLE public.user_invitations TO ${roleIdent}`);
+  }
+
   // Grant narrowly scoped EXECUTE on subvault_internal onboarding/admin routines when schema exists
   const internalSchemaExists = await client.query<{ exists: boolean }>(
     `SELECT EXISTS (
@@ -236,7 +248,7 @@ export async function applyAppRolePrivileges(
     }
     if (presentInternal.has('admin_set_user_platform_role')) {
       await client.query(
-        `GRANT EXECUTE ON FUNCTION subvault_internal.admin_set_user_platform_role(uuid, uuid, varchar, varchar, text) TO ${roleIdent}`
+        `GRANT EXECUTE ON FUNCTION subvault_internal.admin_set_user_platform_role(uuid, uuid, uuid, varchar, varchar, text) TO ${roleIdent}`
       );
     }
     if (presentInternal.has('accept_user_invitation')) {

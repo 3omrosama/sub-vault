@@ -1,9 +1,9 @@
 From 90a4536d0a06ca0f836f4b5125cdd60a0aadbd7c Mon Sep 17 00:00:00 2001
 From: SubVault Engineering <engineering@subvault.local>
 Date: Fri, 11 Dec 2026 23:59:37 +0000
-Subject: [PATCH] feat(onboarding): add first installation wizard, invitations,
- public registration control, users management, and compact notification
- popover
+Subject: [PATCH 1/2] feat(onboarding): add first installation wizard,
+ invitations, public registration control, users management, and compact
+ notification popover
 
 ---
  backend/src/app.ts                            |   10 +
@@ -7244,6 +7244,2121 @@ index e80399b..ece4043 100644
 +}
 +
 +
+-- 
+2.34.1
+
+
+From 5727ebcf5eb92566bfdcb74bfce8643283f7c73d Mon Sep 17 00:00:00 2001
+From: SubVault Engineering <engineering@subvault.local>
+Date: Sat, 12 Dec 2026 00:19:35 +0000
+Subject: [PATCH 2/2] security(onboarding): add workspace role editing, enforce
+ role-derived RBAC, harden migration 0006, and verify PG16 suite
+
+---
+ backend/src/db/index.ts                       |  14 +-
+ ...0006_user_onboarding_access_management.sql | 173 ++++++-
+ backend/src/modules/admin/admin.routes.ts     | 101 +++-
+ backend/src/modules/admin/admin.service.ts    | 255 ++++++++-
+ ...ding_access_management.integration.test.ts | 269 +++++++++-
+ .../onboarding_access_management.unit.test.ts |  59 +++
+ .../p0.smtp_isolation.integration.test.ts     |  15 +-
+ .../settings/UsersManagementSection.tsx       | 486 +++++++++++++++---
+ src/services/storageRepository.ts             |  50 +-
+ src/types/subvault.ts                         |   7 +
+ 10 files changed, 1324 insertions(+), 105 deletions(-)
+
+diff --git a/backend/src/db/index.ts b/backend/src/db/index.ts
+index fe2d117..e6d41f1 100644
+--- a/backend/src/db/index.ts
++++ b/backend/src/db/index.ts
+@@ -211,6 +211,18 @@ export async function applyAppRolePrivileges(
+     );
+   }
+ 
++  // Restrict user_invitations: invitations are revoked via revoked_at, never hard-deleted
++  const userInvitesExists = await client.query<{ exists: boolean }>(
++    `SELECT EXISTS (
++       SELECT 1 FROM information_schema.tables
++       WHERE table_schema = 'public' AND table_name = 'user_invitations'
++     ) AS exists`
++  );
++  if (userInvitesExists.rows[0]?.exists) {
++    await client.query(`REVOKE DELETE ON TABLE public.user_invitations FROM ${roleIdent}`);
++    await client.query(`GRANT SELECT, INSERT, UPDATE ON TABLE public.user_invitations TO ${roleIdent}`);
++  }
++
+   // Grant narrowly scoped EXECUTE on subvault_internal onboarding/admin routines when schema exists
+   const internalSchemaExists = await client.query<{ exists: boolean }>(
+     `SELECT EXISTS (
+@@ -236,7 +248,7 @@ export async function applyAppRolePrivileges(
+     }
+     if (presentInternal.has('admin_set_user_platform_role')) {
+       await client.query(
+-        `GRANT EXECUTE ON FUNCTION subvault_internal.admin_set_user_platform_role(uuid, uuid, varchar, varchar, text) TO ${roleIdent}`
++        `GRANT EXECUTE ON FUNCTION subvault_internal.admin_set_user_platform_role(uuid, uuid, uuid, varchar, varchar, text) TO ${roleIdent}`
+       );
+     }
+     if (presentInternal.has('accept_user_invitation')) {
+diff --git a/backend/src/db/migrations/0006_user_onboarding_access_management.sql b/backend/src/db/migrations/0006_user_onboarding_access_management.sql
+index 62a3a9a..a17595c 100644
+--- a/backend/src/db/migrations/0006_user_onboarding_access_management.sql
++++ b/backend/src/db/migrations/0006_user_onboarding_access_management.sql
+@@ -5,6 +5,32 @@
+ --   - Host-only Super Admin recovery functions in `public` remain revoked from `subvault_app` and PUBLIC
+ --   - Upgrade-safe seeding marks pre-existing installations with users as `installation_completed = true`
+ 
++-- ============================================================================
++-- 0. Add `audit_scope` column to `public.audit_logs` (matches Drizzle schema)
++--    Append-only triggers disallow UPDATE on `audit_logs`, so adding the column
++--    with a safe DEFAULT populates existing rows without triggering BEFORE UPDATE.
++-- ============================================================================
++ALTER TABLE public.audit_logs
++  ADD COLUMN IF NOT EXISTS audit_scope varchar(24) NOT NULL DEFAULT 'global';
++--> statement-breakpoint
++
++DO $$
++BEGIN
++  IF NOT EXISTS (
++    SELECT 1 FROM pg_catalog.pg_constraint
++    WHERE conname = 'chk_audit_logs_scope' AND conrelid = 'public.audit_logs'::regclass
++  ) THEN
++    ALTER TABLE public.audit_logs
++      ADD CONSTRAINT chk_audit_logs_scope
++      CHECK (audit_scope IN ('workspace', 'global', 'organization', 'platform'));
++  END IF;
++END $$;
++--> statement-breakpoint
++
++CREATE INDEX IF NOT EXISTS idx_audit_logs_scope_created
++  ON public.audit_logs (audit_scope, created_at DESC);
++--> statement-breakpoint
++
+ -- ============================================================================
+ -- 1. Singleton System Settings Table (First Installation + Registration Gate)
+ -- ============================================================================
+@@ -56,10 +82,12 @@ ON CONFLICT (id) DO NOTHING;
+ CREATE OR REPLACE FUNCTION public.enforce_system_settings_integrity()
+ RETURNS trigger
+ LANGUAGE plpgsql
++SET search_path = pg_catalog, public
+ AS $$
+ DECLARE
+   v_is_superuser boolean := false;
+   v_is_table_owner boolean := false;
++  v_is_privileged boolean := false;
+ BEGIN
+   IF TG_OP = 'DELETE' THEN
+     RAISE EXCEPTION 'Deletion of system_settings is forbidden.'
+@@ -67,7 +95,7 @@ BEGIN
+   END IF;
+ 
+   IF TG_OP = 'UPDATE' THEN
+-    SELECT r.rolsuper INTO v_is_superuser
++    SELECT COALESCE(r.rolsuper, false) INTO v_is_superuser
+     FROM pg_catalog.pg_roles r
+     WHERE r.rolname = current_user;
+ 
+@@ -76,6 +104,13 @@ BEGIN
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relname = 'system_settings';
+ 
++    v_is_privileged := (COALESCE(v_is_superuser, false) OR COALESCE(v_is_table_owner, false));
++
++    IF NEW.id IS DISTINCT FROM OLD.id OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
++      RAISE EXCEPTION 'system_settings primary identity fields are immutable.'
++        USING ERRCODE = '23514';
++    END IF;
++
+     IF OLD.installation_completed = true AND NEW.installation_completed = false THEN
+       RAISE EXCEPTION 'First installation is permanently locked and cannot be reverted.'
+         USING ERRCODE = '23514';
+@@ -89,8 +124,12 @@ BEGIN
+         USING ERRCODE = '23514';
+     END IF;
+ 
+-    IF OLD.installation_completed = false AND NEW.installation_completed = true THEN
+-      IF NOT (COALESCE(v_is_superuser, false) OR COALESCE(v_is_table_owner, false)) THEN
++    IF OLD.installation_completed = false AND (
++      NEW.installation_completed IS DISTINCT FROM OLD.installation_completed
++      OR NEW.installation_completed_at IS DISTINCT FROM OLD.installation_completed_at
++      OR NEW.installed_by_user_id IS DISTINCT FROM OLD.installed_by_user_id
++    ) THEN
++      IF NOT v_is_privileged THEN
+         RAISE EXCEPTION 'installation_completed can only be finalized through the atomic installation procedure.'
+           USING ERRCODE = '42501';
+       END IF;
+@@ -187,6 +226,7 @@ DECLARE
+   v_user_id uuid;
+   v_now timestamptz := now();
+   v_normalized_email public.citext;
++  v_prev_platform_audit text;
+ BEGIN
+   IF p_email IS NULL OR btrim(p_email::text) = '' THEN
+     RAISE EXCEPTION 'Email is required for initial installation.'
+@@ -224,13 +264,6 @@ BEGIN
+   END IF;
+ 
+   IF EXISTS (SELECT 1 FROM public.users LIMIT 1) THEN
+-    -- Self-heal lock if users already exist
+-    UPDATE public.system_settings
+-    SET installation_completed = true,
+-        installation_completed_at = v_now,
+-        updated_at = v_now
+-    WHERE id = 1;
+-
+     RAISE EXCEPTION 'Initial installation cannot run because user accounts already exist.'
+       USING ERRCODE = '23514';
+   END IF;
+@@ -267,7 +300,9 @@ BEGIN
+       updated_at = v_now
+   WHERE id = 1;
+ 
++  v_prev_platform_audit := COALESCE(pg_catalog.current_setting('app.allow_platform_audit', true), '');
+   PERFORM pg_catalog.set_config('app.allow_platform_audit', 'true', true);
++
+   INSERT INTO public.audit_logs (
+     workspace_id,
+     organization_id,
+@@ -290,9 +325,11 @@ BEGIN
+       'installedByUserId', v_user_id,
+       'publicRegistrationEnabled', false
+     ),
+-    COALESCE(NULLIF(btrim(p_request_id), ''), 'setup-init')
++    left(COALESCE(NULLIF(btrim(p_request_id), ''), 'setup-init'), 64)
+   );
+ 
++  PERFORM pg_catalog.set_config('app.allow_platform_audit', v_prev_platform_audit, true);
++
+   RETURN QUERY
+   SELECT u.id, u.email, u.full_name, u.platform_role
+   FROM public.users u
+@@ -304,9 +341,13 @@ $$;
+ REVOKE ALL ON FUNCTION subvault_internal.complete_first_installation(public.citext, text, varchar, varchar, varchar, varchar) FROM PUBLIC;
+ --> statement-breakpoint
+ 
+--- 3B. Audited Super Admin Platform Role Change (enforces active verified SA actor + last-SA protection)
++-- 3B. Audited Super Admin Platform Role Change (requires live SA session + advisory lock + last-SA protection)
++DROP FUNCTION IF EXISTS subvault_internal.admin_set_user_platform_role(uuid, uuid, varchar, varchar, text);
++--> statement-breakpoint
++
+ CREATE OR REPLACE FUNCTION subvault_internal.admin_set_user_platform_role(
+   p_actor_user_id uuid,
++  p_actor_session_id uuid,
+   p_target_user_id uuid,
+   p_new_role varchar(24),
+   p_request_id varchar(120) DEFAULT NULL,
+@@ -323,10 +364,17 @@ SET search_path = pg_catalog, public
+ AS $$
+ DECLARE
+   v_actor public.users%ROWTYPE;
++  v_session_valid boolean := false;
+   v_target public.users%ROWTYPE;
+-  v_other_sa_count integer;
++  v_other_sa_count bigint;
+   v_prev_role varchar(24);
++  v_prev_platform_audit text;
+ BEGIN
++  IF p_actor_user_id IS NULL OR p_actor_session_id IS NULL OR p_target_user_id IS NULL THEN
++    RAISE EXCEPTION 'actor_user_id, actor_session_id, and target_user_id are required.'
++      USING ERRCODE = '22023';
++  END IF;
++
+   IF p_new_role NOT IN ('super_admin', 'user') THEN
+     RAISE EXCEPTION 'Invalid platform_role "%".', p_new_role
+       USING ERRCODE = '22023';
+@@ -348,6 +396,20 @@ BEGIN
+       USING ERRCODE = '42501';
+   END IF;
+ 
++  SELECT EXISTS (
++    SELECT 1
++    FROM public.sessions s
++    WHERE s.id = p_actor_session_id
++      AND s.user_id = p_actor_user_id
++      AND s.revoked_at IS NULL
++      AND s.expires_at > now()
++  ) INTO v_session_valid;
++
++  IF NOT v_session_valid THEN
++    RAISE EXCEPTION 'An active, non-revoked Super Administrator session is required to modify platform roles.'
++      USING ERRCODE = '42501';
++  END IF;
++
+   SELECT * INTO v_target
+   FROM public.users
+   WHERE id = p_target_user_id
+@@ -373,13 +435,17 @@ BEGIN
+   END IF;
+ 
+   IF v_prev_role = 'super_admin' AND p_new_role <> 'super_admin' THEN
+-    SELECT COUNT(*)::integer INTO v_other_sa_count
+-    FROM public.users
+-    WHERE id <> p_target_user_id
+-      AND platform_role = 'super_admin'
+-      AND is_active = true
+-      AND suspended_at IS NULL
+-      AND email_verified_at IS NOT NULL;
++    SELECT count(*) INTO v_other_sa_count
++    FROM (
++      SELECT id
++      FROM public.users
++      WHERE id <> p_target_user_id
++        AND platform_role = 'super_admin'
++        AND is_active = true
++        AND suspended_at IS NULL
++        AND email_verified_at IS NOT NULL
++      FOR SHARE
++    ) remaining_admins;
+ 
+     IF v_other_sa_count = 0 THEN
+       RAISE EXCEPTION 'Cannot demote the last active Super Administrator.'
+@@ -392,7 +458,9 @@ BEGIN
+       updated_at = now()
+   WHERE id = p_target_user_id;
+ 
++  v_prev_platform_audit := COALESCE(pg_catalog.current_setting('app.allow_platform_audit', true), '');
+   PERFORM pg_catalog.set_config('app.allow_platform_audit', 'true', true);
++
+   INSERT INTO public.audit_logs (
+     workspace_id,
+     organization_id,
+@@ -406,7 +474,7 @@ BEGIN
+     request_id
+   ) VALUES (
+     NULL,
+-    NULL,
++    v_target.organization_id,
+     'platform',
+     p_actor_user_id,
+     'admin.user_role_changed',
+@@ -415,17 +483,20 @@ BEGIN
+     jsonb_build_object('platformRole', v_prev_role),
+     jsonb_build_object(
+       'platformRole', p_new_role,
++      'actorSessionId', p_actor_session_id,
+       'reason', COALESCE(NULLIF(btrim(p_reason), ''), 'super_admin_update')
+     ),
+-    COALESCE(NULLIF(btrim(p_request_id), ''), 'admin-role-change')
++    left(COALESCE(NULLIF(btrim(p_request_id), ''), 'admin-role-change'), 64)
+   );
+ 
++  PERFORM pg_catalog.set_config('app.allow_platform_audit', v_prev_platform_audit, true);
++
+   RETURN QUERY SELECT p_target_user_id, v_prev_role, p_new_role;
+ END;
+ $$;
+ --> statement-breakpoint
+ 
+-REVOKE ALL ON FUNCTION subvault_internal.admin_set_user_platform_role(uuid, uuid, varchar, varchar, text) FROM PUBLIC;
++REVOKE ALL ON FUNCTION subvault_internal.admin_set_user_platform_role(uuid, uuid, uuid, varchar, varchar, text) FROM PUBLIC;
+ --> statement-breakpoint
+ 
+ -- 3C. Atomic Invitation Acceptance (uses server-stored role from hashed token; never trusts caller role)
+@@ -456,6 +527,7 @@ DECLARE
+   v_settings public.system_settings%ROWTYPE;
+   v_user_id uuid;
+   v_now timestamptz := now();
++  v_prev_platform_audit text;
+ BEGIN
+   IF p_token_hash IS NULL OR length(p_token_hash) <> 64 THEN
+     RAISE EXCEPTION 'Invalid invitation token hash.'
+@@ -555,7 +627,9 @@ BEGIN
+       accepted_by_user_id = v_user_id
+   WHERE id = v_invite.id;
+ 
++  v_prev_platform_audit := COALESCE(pg_catalog.current_setting('app.allow_platform_audit', true), '');
+   PERFORM pg_catalog.set_config('app.allow_platform_audit', 'true', true);
++
+   INSERT INTO public.audit_logs (
+     workspace_id,
+     organization_id,
+@@ -580,9 +654,11 @@ BEGIN
+       'workspaceId', v_invite.workspace_id,
+       'workspaceRole', v_invite.workspace_role
+     ),
+-    COALESCE(NULLIF(btrim(p_request_id), ''), 'invite-accept')
++    left(COALESCE(NULLIF(btrim(p_request_id), ''), 'invite-accept'), 64)
+   );
+ 
++  PERFORM pg_catalog.set_config('app.allow_platform_audit', v_prev_platform_audit, true);
++
+   RETURN QUERY
+   SELECT
+     v_invite.id,
+@@ -597,3 +673,52 @@ $$;
+ --> statement-breakpoint
+ 
+ REVOKE ALL ON FUNCTION subvault_internal.accept_user_invitation(char, varchar, text, varchar, varchar, varchar) FROM PUBLIC;
++--> statement-breakpoint
++
++-- ============================================================================
++-- 4. Apply least-privilege database permissions directly in SQL migration
++--    for existing non-superuser app roles (`subvault_app` or custom DB_APP_USER)
++--    so standalone `drizzle-kit migrate` / `psql` runs match bootstrapAppRole.
++-- ============================================================================
++DO $$
++DECLARE
++  v_role RECORD;
++BEGIN
++  FOR v_role IN
++    SELECT rolname
++    FROM pg_catalog.pg_roles
++    WHERE NOT rolsuper
++      AND rolname NOT LIKE 'pg_%'
++      AND (
++        rolname = 'subvault_app'
++        OR has_table_privilege(oid, 'public.users', 'SELECT')
++      )
++  LOOP
++    -- system_settings: SELECT + narrow column-level UPDATE only (zero INSERT/DELETE or install lock tamper)
++    EXECUTE format('REVOKE INSERT, UPDATE, DELETE ON TABLE public.system_settings FROM %I', v_role.rolname);
++    EXECUTE format('GRANT SELECT ON TABLE public.system_settings TO %I', v_role.rolname);
++    EXECUTE format(
++      'GRANT UPDATE (public_registration_enabled, updated_by_user_id, updated_at) ON TABLE public.system_settings TO %I',
++      v_role.rolname
++    );
++
++    -- user_invitations: SELECT, INSERT, UPDATE only (invitations are revoked, never hard-deleted)
++    EXECUTE format('REVOKE DELETE ON TABLE public.user_invitations FROM %I', v_role.rolname);
++    EXECUTE format('GRANT SELECT, INSERT, UPDATE ON TABLE public.user_invitations TO %I', v_role.rolname);
++
++    -- subvault_internal schema & narrowly scoped routines
++    EXECUTE format('GRANT USAGE ON SCHEMA subvault_internal TO %I', v_role.rolname);
++    EXECUTE format(
++      'GRANT EXECUTE ON FUNCTION subvault_internal.complete_first_installation(public.citext, text, varchar, varchar, varchar, varchar) TO %I',
++      v_role.rolname
++    );
++    EXECUTE format(
++      'GRANT EXECUTE ON FUNCTION subvault_internal.admin_set_user_platform_role(uuid, uuid, uuid, varchar, varchar, text) TO %I',
++      v_role.rolname
++    );
++    EXECUTE format(
++      'GRANT EXECUTE ON FUNCTION subvault_internal.accept_user_invitation(char, varchar, text, varchar, varchar, varchar) TO %I',
++      v_role.rolname
++    );
++  END LOOP;
++END $$;
+diff --git a/backend/src/modules/admin/admin.routes.ts b/backend/src/modules/admin/admin.routes.ts
+index 5fe1ff9..10064e0 100644
+--- a/backend/src/modules/admin/admin.routes.ts
++++ b/backend/src/modules/admin/admin.routes.ts
+@@ -3,11 +3,12 @@ import { z } from 'zod';
+ import type { AppEnv } from '../../config/env.js';
+ import type { SubVaultDb } from '../../db/index.js';
+ import { createRequireAuth, createRequireSuperAdmin } from '../../middleware/auth.js';
+-import { INVITABLE_WORKSPACE_ROLES } from '../../rbac/permissions.js';
++import { INVITABLE_WORKSPACE_ROLES, WORKSPACE_ROLES } from '../../rbac/permissions.js';
+ import { extractRequestMeta } from '../../shared/audit.js';
+ import { badRequest } from '../../shared/errors.js';
+ import {
+   createAdminInvitation,
++  getAdminRolePermissionMatrix,
+   getAdminSystemSettings,
+   getAdminUserDetail,
+   listAdminInvitations,
+@@ -35,11 +36,27 @@ const listUsersQuerySchema = z.object({
+   pageSize: z.coerce.number().int().min(1).max(100).default(20),
+ });
+ 
++const workspaceMembershipUpdateSchema = z
++  .object({
++    workspaceId: z.string().uuid(),
++    role: z.enum(WORKSPACE_ROLES),
++  })
++  .strict();
++
++const setSingleWorkspaceRoleSchema = z
++  .object({
++    role: z.enum(WORKSPACE_ROLES),
++    reason: z.string().trim().max(240).optional(),
++  })
++  .strict();
++
+ const updateUserSchema = z
+   .object({
+     fullName: z.string().trim().min(2).max(120).optional(),
+     isActive: z.boolean().optional(),
+     platformRole: z.enum(['super_admin', 'user']).optional(),
++    workspaceMemberships: z.array(workspaceMembershipUpdateSchema).max(50).optional(),
++    removeWorkspaceIds: z.array(z.string().uuid()).max(50).optional(),
+     reason: z.string().trim().max(240).optional(),
+   })
+   .strict()
+@@ -47,8 +64,13 @@ const updateUserSchema = z
+     (data) =>
+       data.fullName !== undefined ||
+       data.isActive !== undefined ||
+-      data.platformRole !== undefined,
+-    { message: 'At least one updatable field (fullName, isActive, platformRole) is required.' }
++      data.platformRole !== undefined ||
++      (data.workspaceMemberships !== undefined && data.workspaceMemberships.length > 0) ||
++      (data.removeWorkspaceIds !== undefined && data.removeWorkspaceIds.length > 0),
++    {
++      message:
++        'At least one updatable field (fullName, isActive, platformRole, workspaceMemberships, removeWorkspaceIds) is required.',
++    }
+   );
+ 
+ const listInvitationsQuerySchema = z.object({
+@@ -102,11 +124,25 @@ export function createAdminRouter(db: SubVaultDb, env: AppEnv): Router {
+     }
+   });
+ 
+-  // Workspaces lookup for Super Admin invitation assignment
++  // Authoritative RBAC role-permission matrix
++  router.get('/rbac', (_req, res) => {
++    res.status(200).json({
++      permissionModel: 'role_derived',
++      workspaceRoles: WORKSPACE_ROLES,
++      rolePermissions: getAdminRolePermissionMatrix(),
++      platformRoles: ['super_admin', 'user'],
++    });
++  });
++
++  // Workspaces lookup + role-derived permission matrix for Super Admin access management
+   router.get('/workspaces', async (_req, res, next) => {
+     try {
+       const items = await listAdminWorkspaces(db);
+-      res.status(200).json({ items });
++      res.status(200).json({
++        items,
++        permissionModel: 'role_derived',
++        rolePermissions: getAdminRolePermissionMatrix(),
++      });
+     } catch (err) {
+       next(err);
+     }
+@@ -146,6 +182,7 @@ export function createAdminRouter(db: SubVaultDb, env: AppEnv): Router {
+       const result = await updateAdminUser(
+         db,
+         req.auth!.userId,
++        req.auth!.sessionId,
+         userId,
+         body,
+         extractRequestMeta(req)
+@@ -156,6 +193,60 @@ export function createAdminRouter(db: SubVaultDb, env: AppEnv): Router {
+     }
+   });
+ 
++  router.put('/users/:userId/workspaces/:workspaceId', async (req, res, next) => {
++    try {
++      const userId = typeof req.params.userId === 'string' ? req.params.userId : '';
++      const workspaceId = typeof req.params.workspaceId === 'string' ? req.params.workspaceId : '';
++      if (!UUID_REGEX.test(userId)) {
++        throw badRequest('INVALID_USER_ID', 'Invalid user ID format.');
++      }
++      if (!UUID_REGEX.test(workspaceId)) {
++        throw badRequest('INVALID_WORKSPACE_ID', 'Invalid workspace ID format.');
++      }
++      const body = setSingleWorkspaceRoleSchema.parse(req.body);
++      const result = await updateAdminUser(
++        db,
++        req.auth!.userId,
++        req.auth!.sessionId,
++        userId,
++        {
++          workspaceMemberships: [{ workspaceId, role: body.role }],
++          reason: body.reason,
++        },
++        extractRequestMeta(req)
++      );
++      res.status(200).json(result);
++    } catch (err) {
++      next(err);
++    }
++  });
++
++  router.delete('/users/:userId/workspaces/:workspaceId', async (req, res, next) => {
++    try {
++      const userId = typeof req.params.userId === 'string' ? req.params.userId : '';
++      const workspaceId = typeof req.params.workspaceId === 'string' ? req.params.workspaceId : '';
++      if (!UUID_REGEX.test(userId)) {
++        throw badRequest('INVALID_USER_ID', 'Invalid user ID format.');
++      }
++      if (!UUID_REGEX.test(workspaceId)) {
++        throw badRequest('INVALID_WORKSPACE_ID', 'Invalid workspace ID format.');
++      }
++      const result = await updateAdminUser(
++        db,
++        req.auth!.userId,
++        req.auth!.sessionId,
++        userId,
++        {
++          removeWorkspaceIds: [workspaceId],
++        },
++        extractRequestMeta(req)
++      );
++      res.status(200).json(result);
++    } catch (err) {
++      next(err);
++    }
++  });
++
+   // Invitations Management
+   router.get('/invitations', async (req, res, next) => {
+     try {
+diff --git a/backend/src/modules/admin/admin.service.ts b/backend/src/modules/admin/admin.service.ts
+index 0616243..a938459 100644
+--- a/backend/src/modules/admin/admin.service.ts
++++ b/backend/src/modules/admin/admin.service.ts
+@@ -11,11 +11,14 @@ import {
+ } from '../../db/schema/index.js';
+ import type { PlatformRole } from '../../middleware/auth.js';
+ import {
++  getRolePermissions,
+   INVITABLE_WORKSPACE_ROLES,
+   isWorkspaceRole,
++  WORKSPACE_ROLES,
++  type Permission,
+   type WorkspaceRole,
+ } from '../../rbac/permissions.js';
+-import { writePlatformAuditLog, type RequestMeta } from '../../shared/audit.js';
++import { writeAuditLog, writePlatformAuditLog, type RequestMeta } from '../../shared/audit.js';
+ import { AppError, badRequest, conflict, forbidden, notFound } from '../../shared/errors.js';
+ import { escapeHtml } from '../../shared/html.js';
+ import { logger } from '../../shared/logger.js';
+@@ -40,6 +43,18 @@ export interface AdminUserWorkspaceMembershipDto {
+   workspaceName: string;
+   workspaceType: 'personal' | 'company';
+   role: WorkspaceRole;
++  permissions: Permission[];
++}
++
++export function getAdminRolePermissionMatrix(): Record<WorkspaceRole, Permission[]> {
++  return {
++    owner: getRolePermissions('owner'),
++    admin: getRolePermissions('admin'),
++    editor: getRolePermissions('editor'),
++    finance: getRolePermissions('finance'),
++    member: getRolePermissions('member'),
++    viewer: getRolePermissions('viewer'),
++  };
+ }
+ 
+ export interface AdminUserDto {
+@@ -299,6 +314,7 @@ export async function listAdminUsers(
+         workspaceName: row.workspaceName,
+         workspaceType: row.workspaceType,
+         role: row.role,
++        permissions: getRolePermissions(row.role),
+       });
+       membershipsByUser.set(row.userId, list);
+     }
+@@ -386,18 +402,27 @@ export async function getAdminUserDetail(db: SubVaultDb, userId: string): Promis
+         workspaceName: m.workspaceName,
+         workspaceType: m.workspaceType,
+         role: m.role as WorkspaceRole,
++        permissions: getRolePermissions(m.role as WorkspaceRole),
+       })),
+   };
+ }
+ 
++export interface AdminWorkspaceMembershipInput {
++  workspaceId: string;
++  role: WorkspaceRole;
++}
++
+ export async function updateAdminUser(
+   db: SubVaultDb,
+   actorUserId: string,
++  actorSessionId: string,
+   targetUserId: string,
+   input: {
+     fullName?: string;
+     isActive?: boolean;
+     platformRole?: PlatformRole;
++    workspaceMemberships?: AdminWorkspaceMembershipInput[];
++    removeWorkspaceIds?: string[];
+     reason?: string;
+   },
+   meta: RequestMeta
+@@ -407,6 +432,28 @@ export async function updateAdminUser(
+     throw notFound('USER_NOT_FOUND', 'User account not found.');
+   }
+ 
++  const workspaceUpserts = input.workspaceMemberships ?? [];
++  const removeWorkspaceIds = Array.from(new Set(input.removeWorkspaceIds ?? []));
++  const seenUpsertIds = new Set<string>();
++  for (const item of workspaceUpserts) {
++    if (!WORKSPACE_ROLES.includes(item.role)) {
++      throw badRequest('INVALID_WORKSPACE_ROLE', `Unrecognized workspace role "${item.role}".`);
++    }
++    if (seenUpsertIds.has(item.workspaceId)) {
++      throw badRequest(
++        'DUPLICATE_WORKSPACE_ASSIGNMENT',
++        'Each workspace may appear at most once in workspaceMemberships.'
++      );
++    }
++    seenUpsertIds.add(item.workspaceId);
++    if (removeWorkspaceIds.includes(item.workspaceId)) {
++      throw badRequest(
++        'CONFLICTING_WORKSPACE_UPDATES',
++        'A workspace cannot be updated and removed in the same request.'
++      );
++    }
++  }
++
+   const currentRole: PlatformRole = target.platformRole === 'super_admin' ? 'super_admin' : 'user';
+   const nextRole: PlatformRole = input.platformRole ?? currentRole;
+   const currentActive = target.isActive && target.suspendedAt === null;
+@@ -453,6 +500,12 @@ export async function updateAdminUser(
+ 
+   let revokedSessionsCount = 0;
+   const now = new Date();
++  const workspaceChangesSummary: Array<{
++    workspaceId: string;
++    operation: 'added' | 'role_updated' | 'removed';
++    previousRole?: WorkspaceRole;
++    newRole?: WorkspaceRole;
++  }> = [];
+ 
+   try {
+     await db.transaction(async (tx) => {
+@@ -468,11 +521,12 @@ export async function updateAdminUser(
+           .where(eq(users.id, targetUserId));
+       }
+ 
+-      // 2. Apply platform role change via audited internal DB procedure (enforces advisory lock + last-SA guard)
++      // 2. Apply platform role change via audited internal DB procedure (enforces live session + advisory lock + last-SA guard)
+       if (input.platformRole !== undefined && input.platformRole !== currentRole) {
+         await tx.execute(
+           sql`SELECT * FROM subvault_internal.admin_set_user_platform_role(
+                 ${actorUserId}::uuid,
++                ${actorSessionId}::uuid,
+                 ${targetUserId}::uuid,
+                 ${input.platformRole},
+                 ${meta.requestId},
+@@ -496,7 +550,182 @@ export async function updateAdminUser(
+         await tx.update(users).set(updates).where(eq(users.id, targetUserId));
+       }
+ 
+-      // 4. Immediately revoke all active sessions when deactivating an account
++      // 4. Apply workspace membership additions and role updates
++      for (const item of workspaceUpserts) {
++        const [ws] = await tx
++          .select({ id: workspaces.id, archivedAt: workspaces.archivedAt })
++          .from(workspaces)
++          .where(eq(workspaces.id, item.workspaceId))
++          .limit(1);
++
++        if (!ws || ws.archivedAt !== null) {
++          throw notFound('WORKSPACE_NOT_FOUND', 'Target workspace was not found or is archived.');
++        }
++
++        const [existingMembership] = await tx
++          .select()
++          .from(workspaceMembers)
++          .where(
++            and(
++              eq(workspaceMembers.workspaceId, item.workspaceId),
++              eq(workspaceMembers.userId, targetUserId)
++            )
++          )
++          .limit(1);
++
++        if (existingMembership) {
++          const prevRole = existingMembership.role as WorkspaceRole;
++          if (prevRole === item.role) {
++            continue;
++          }
++
++          if (prevRole === 'owner' && item.role !== 'owner') {
++            const owners = await tx
++              .select({ id: workspaceMembers.id })
++              .from(workspaceMembers)
++              .where(
++                and(
++                  eq(workspaceMembers.workspaceId, item.workspaceId),
++                  eq(workspaceMembers.role, 'owner')
++                )
++              );
++            if (owners.length <= 1) {
++              throw conflict(
++                'LAST_OWNER_PROTECTED',
++                'Cannot demote the last remaining owner of a workspace.'
++              );
++            }
++          }
++
++          await tx
++            .update(workspaceMembers)
++            .set({ role: item.role })
++            .where(eq(workspaceMembers.id, existingMembership.id));
++
++          await tx.execute(
++            sql`SELECT set_config('app.current_workspace_id', ${item.workspaceId}, true)`
++          );
++          await writeAuditLog(tx, {
++            workspaceId: item.workspaceId,
++            actorUserId,
++            action: 'member.role_updated',
++            entityType: 'workspace_member',
++            entityId: existingMembership.id,
++            beforeState: { userId: targetUserId, role: prevRole },
++            afterState: {
++              userId: targetUserId,
++              role: item.role,
++              source: 'admin_users_management',
++            },
++            ipAddress: meta.ipAddress,
++            userAgent: meta.userAgent,
++            requestId: meta.requestId,
++          });
++
++          workspaceChangesSummary.push({
++            workspaceId: item.workspaceId,
++            operation: 'role_updated',
++            previousRole: prevRole,
++            newRole: item.role,
++          });
++        } else {
++          const [insertedMembership] = await tx
++            .insert(workspaceMembers)
++            .values({
++              workspaceId: item.workspaceId,
++              userId: targetUserId,
++              role: item.role,
++              invitedBy: actorUserId,
++            })
++            .returning();
++
++          await tx.execute(
++            sql`SELECT set_config('app.current_workspace_id', ${item.workspaceId}, true)`
++          );
++          await writeAuditLog(tx, {
++            workspaceId: item.workspaceId,
++            actorUserId,
++            action: 'member.joined',
++            entityType: 'workspace_member',
++            entityId: insertedMembership!.id,
++            afterState: {
++              userId: targetUserId,
++              role: item.role,
++              source: 'admin_users_management',
++            },
++            ipAddress: meta.ipAddress,
++            userAgent: meta.userAgent,
++            requestId: meta.requestId,
++          });
++
++          workspaceChangesSummary.push({
++            workspaceId: item.workspaceId,
++            operation: 'added',
++            newRole: item.role,
++          });
++        }
++      }
++
++      // 5. Apply workspace membership removals (with last-owner guard)
++      for (const removeWsId of removeWorkspaceIds) {
++        const [existingMembership] = await tx
++          .select()
++          .from(workspaceMembers)
++          .where(
++            and(
++              eq(workspaceMembers.workspaceId, removeWsId),
++              eq(workspaceMembers.userId, targetUserId)
++            )
++          )
++          .limit(1);
++
++        if (!existingMembership) {
++          throw notFound('MEMBER_NOT_FOUND', 'User is not a member of the specified workspace.');
++        }
++
++        const prevRole = existingMembership.role as WorkspaceRole;
++        if (prevRole === 'owner') {
++          const owners = await tx
++            .select({ id: workspaceMembers.id })
++            .from(workspaceMembers)
++            .where(
++              and(eq(workspaceMembers.workspaceId, removeWsId), eq(workspaceMembers.role, 'owner'))
++            );
++          if (owners.length <= 1) {
++            throw conflict(
++              'LAST_OWNER_PROTECTED',
++              'Cannot remove the last remaining owner of a workspace.'
++            );
++          }
++        }
++
++        await tx.delete(workspaceMembers).where(eq(workspaceMembers.id, existingMembership.id));
++
++        await tx.execute(sql`SELECT set_config('app.current_workspace_id', ${removeWsId}, true)`);
++        await writeAuditLog(tx, {
++          workspaceId: removeWsId,
++          actorUserId,
++          action: 'member.removed',
++          entityType: 'workspace_member',
++          entityId: existingMembership.id,
++          beforeState: {
++            userId: targetUserId,
++            role: prevRole,
++            source: 'admin_users_management',
++          },
++          ipAddress: meta.ipAddress,
++          userAgent: meta.userAgent,
++          requestId: meta.requestId,
++        });
++
++        workspaceChangesSummary.push({
++          workspaceId: removeWsId,
++          operation: 'removed',
++          previousRole: prevRole,
++        });
++      }
++
++      // 6. Immediately revoke all active sessions when deactivating an account
+       if (input.isActive === false && currentActive) {
+         const revoked = await tx
+           .update(sessions)
+@@ -515,6 +744,12 @@ export async function updateAdminUser(
+         'Cannot demote or deactivate the last active Super Administrator.'
+       );
+     }
++    if (code === '23514' && /cross-company workspace membership/i.test(message)) {
++      throw conflict(
++        'CROSS_ORGANIZATION_MEMBERSHIP_PROHIBITED',
++        'Cannot assign user to a workspace belonging to a different organization.'
++      );
++    }
+     if (code === '23514' && /unverified|inactive|suspended/i.test(message)) {
+       throw badRequest(
+         'USER_NOT_ELIGIBLE_FOR_SUPER_ADMIN',
+@@ -527,13 +762,22 @@ export async function updateAdminUser(
+     throw err;
+   }
+ 
+-  if (input.fullName !== undefined || input.isActive !== undefined) {
++  if (
++    input.fullName !== undefined ||
++    input.isActive !== undefined ||
++    workspaceChangesSummary.length > 0
++  ) {
+     await writePlatformAuditLog(db, {
+       actorUserId,
+       action:
+         input.isActive !== undefined && input.isActive !== currentActive
+           ? 'admin.user_status_changed'
+-          : 'admin.user_updated',
++          : workspaceChangesSummary.length > 0 &&
++              input.fullName === undefined &&
++              input.isActive === undefined &&
++              input.platformRole === undefined
++            ? 'admin.user_workspace_access_updated'
++            : 'admin.user_updated',
+       entityType: 'user',
+       entityId: targetUserId,
+       beforeState: {
+@@ -544,6 +788,7 @@ export async function updateAdminUser(
+         fullName: input.fullName?.trim() ?? target.fullName,
+         isActive: nextActive,
+         revokedSessionsCount,
++        workspaceChanges: workspaceChangesSummary,
+       },
+       ipAddress: meta.ipAddress,
+       userAgent: meta.userAgent,
+diff --git a/backend/src/tests/onboarding_access_management.integration.test.ts b/backend/src/tests/onboarding_access_management.integration.test.ts
+index f01f5a7..7b5859a 100644
+--- a/backend/src/tests/onboarding_access_management.integration.test.ts
++++ b/backend/src/tests/onboarding_access_management.integration.test.ts
+@@ -1,10 +1,11 @@
+-import { eq } from 'drizzle-orm';
++import { and, eq } from 'drizzle-orm';
+ import request from 'supertest';
+ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+ import { createApp } from '../app.js';
+ import { loadEnv } from '../config/env.js';
+-import { sessions, userInvitations, users } from '../db/schema/index.js';
++import { organizations, sessions, userInvitations, users, workspaceMembers, workspaces } from '../db/schema/index.js';
+ import { hashOpaqueToken } from '../modules/auth/auth.service.js';
++import { getRolePermissions } from '../rbac/permissions.js';
+ import { bootstrapTestDatabase, teardownTestDatabase, type TestDbContext } from './setup.js';
+ 
+ function parseCookies(setCookieHeaders: string[] | string | undefined): Record<string, string> {
+@@ -43,7 +44,7 @@ describe('User Onboarding & Access Management — PostgreSQL 16 Integration Test
+     // Starts with a fresh, unconfigured database (installation_completed=false, public_registration_enabled=false)
+     ctx = await bootstrapTestDatabase();
+     const env = loadEnv({
+-      NODE_ENV: 'staging',
++      NODE_ENV: 'test',
+       PORT: '4000',
+       HOST: '127.0.0.1',
+       TRUST_PROXY_HOPS: '1',
+@@ -330,4 +331,266 @@ describe('User Onboarding & Access Management — PostgreSQL 16 Integration Test
+       .where(eq(sessions.userId, viewer!.id));
+     expect(activeViewerSessions.every((s) => s.revokedAt !== null)).toBe(true);
+   });
++
++  it('rejects expired invitations cleanly on preview and acceptance', async () => {
++    const expInviteRes = await request(app)
++      .post('/api/v1/admin/invitations')
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('Cookie', cookieHeader(superAdminCookies))
++      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
++      .send({
++        email: 'expired-invitee@subvault.test',
++        platformRole: 'user',
++        expiresInDays: 1,
++      });
++    expect(expInviteRes.status).toBe(201);
++    const expToken = new URL(expInviteRes.body.inviteUrl).searchParams.get('inviteToken')!;
++
++    await ctx.adminRuntime.db
++      .update(userInvitations)
++      .set({
++        createdAt: new Date(Date.now() - 120_000),
++        expiresAt: new Date(Date.now() - 60_000),
++      })
++      .where(eq(userInvitations.id, expInviteRes.body.invitation.id));
++
++    const previewRes = await request(app).get(`/api/v1/onboarding/invitations/${expToken}`);
++    expect(previewRes.status).toBe(410);
++    expect(previewRes.body.error.code).toBe('INVITATION_EXPIRED');
++
++    const acceptRes = await request(app)
++      .post(`/api/v1/onboarding/invitations/${expToken}/accept`)
++      .set('Origin', TRUSTED_ORIGIN)
++      .send({
++        fullName: 'Expired Invitee',
++        password: 'ExpiredPassword!2026',
++      });
++    expect(acceptRes.status).toBe(410);
++    expect(acceptRes.body.error.code).toBe('INVITATION_EXPIRED');
++  });
++
++  it('supports editing existing user workspace roles & memberships, exposes role-derived permissions, and enforces RBAC invariants', async () => {
++    // 1. Verify /api/v1/admin/rbac and /api/v1/admin/workspaces expose strict role-derived matrix
++    const rbacRes = await request(app)
++      .get('/api/v1/admin/rbac')
++      .set('Cookie', cookieHeader(superAdminCookies));
++    expect(rbacRes.status).toBe(200);
++    expect(rbacRes.body.permissionModel).toBe('role_derived');
++    expect(rbacRes.body.rolePermissions.editor).toEqual(getRolePermissions('member'));
++
++    // Look up invited-viewer (reactivate them first so they can also act)
++    const [viewer] = await ctx.adminRuntime.db
++      .select()
++      .from(users)
++      .where(eq(users.email, 'invited-viewer@subvault.test'));
++    expect(viewer).toBeDefined();
++
++    // Create a second company workspace owned by Super Admin to test multi-workspace role editing
++    const wsCreateRes = await request(app)
++      .post('/api/v1/workspaces')
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('Cookie', cookieHeader(superAdminCookies))
++      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
++      .send({ name: 'Operations Vault', defaultCurrency: 'EUR' });
++    expect(wsCreateRes.status).toBe(201);
++    const secondWorkspaceId = wsCreateRes.body.data.id as string;
++
++    // Reject client-supplied per-user permission override attempts
++    const rejectPermsOverride = await request(app)
++      .patch(`/api/v1/admin/users/${viewer!.id}`)
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('Cookie', cookieHeader(superAdminCookies))
++      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
++      .send({
++        workspaceMemberships: [{ workspaceId: primaryWorkspaceId, role: 'editor' }],
++        permissions: ['workspace:owner_ops', 'secrets:rotate_kek'],
++      });
++    expect(rejectPermsOverride.status).toBe(400);
++    expect(rejectPermsOverride.body.error.code).toBe('VALIDATION_ERROR');
++
++    // Update user: reactivate + change primaryWorkspaceId viewer -> editor + add to secondWorkspaceId as finance
++    const editRes = await request(app)
++      .patch(`/api/v1/admin/users/${viewer!.id}`)
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('Cookie', cookieHeader(superAdminCookies))
++      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
++      .send({
++        isActive: true,
++        workspaceMemberships: [
++          { workspaceId: primaryWorkspaceId, role: 'editor' },
++          { workspaceId: secondWorkspaceId, role: 'finance' },
++        ],
++      });
++    expect(editRes.status).toBe(200);
++    expect(editRes.body.user.isActive).toBe(true);
++
++    const primaryMembership = editRes.body.user.workspaces.find(
++      (w: { workspaceId: string }) => w.workspaceId === primaryWorkspaceId
++    );
++    const secondMembership = editRes.body.user.workspaces.find(
++      (w: { workspaceId: string }) => w.workspaceId === secondWorkspaceId
++    );
++    expect(primaryMembership.role).toBe('editor');
++    expect(primaryMembership.permissions).toEqual(getRolePermissions('editor'));
++    expect(secondMembership.role).toBe('finance');
++    expect(secondMembership.permissions).toEqual(getRolePermissions('finance'));
++
++    // Single-workspace role update endpoint (PUT) -> promote viewer to admin in primary workspace
++    const putRoleRes = await request(app)
++      .put(`/api/v1/admin/users/${viewer!.id}/workspaces/${primaryWorkspaceId}`)
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('Cookie', cookieHeader(superAdminCookies))
++      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
++      .send({ role: 'admin' });
++    expect(putRoleRes.status).toBe(200);
++    const updatedPrimary = putRoleRes.body.user.workspaces.find(
++      (w: { workspaceId: string }) => w.workspaceId === primaryWorkspaceId
++    );
++    expect(updatedPrimary.role).toBe('admin');
++    expect(updatedPrimary.permissions).toEqual(getRolePermissions('admin'));
++
++    // Remove user from secondWorkspaceId via DELETE endpoint
++    const removeWsRes = await request(app)
++      .delete(`/api/v1/admin/users/${viewer!.id}/workspaces/${secondWorkspaceId}`)
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('Cookie', cookieHeader(superAdminCookies))
++      .set('X-CSRF-Token', superAdminCookies.sv_csrf!);
++    expect(removeWsRes.status).toBe(200);
++    expect(
++      removeWsRes.body.user.workspaces.some(
++        (w: { workspaceId: string }) => w.workspaceId === secondWorkspaceId
++      )
++    ).toBe(false);
++
++    // Last Workspace Owner protection: cannot demote or remove sole owner (superAdminId) from secondWorkspaceId
++    const demoteLastOwner = await request(app)
++      .put(`/api/v1/admin/users/${superAdminId}/workspaces/${secondWorkspaceId}`)
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('Cookie', cookieHeader(superAdminCookies))
++      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
++      .send({ role: 'admin' });
++    expect(demoteLastOwner.status).toBe(409);
++    expect(demoteLastOwner.body.error.code).toBe('LAST_OWNER_PROTECTED');
++
++    const removeLastOwner = await request(app)
++      .delete(`/api/v1/admin/users/${superAdminId}/workspaces/${secondWorkspaceId}`)
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('Cookie', cookieHeader(superAdminCookies))
++      .set('X-CSRF-Token', superAdminCookies.sv_csrf!);
++    expect(removeLastOwner.status).toBe(409);
++    expect(removeLastOwner.body.error.code).toBe('LAST_OWNER_PROTECTED');
++
++    // Cross-organization workspace membership guard: user in Org A cannot be added to Org B's company workspace
++    const [orgA] = await ctx.adminRuntime.db
++      .insert(organizations)
++      .values({ name: 'Org Alpha', slug: 'org-alpha', createdBy: superAdminId })
++      .returning();
++    const [orgB] = await ctx.adminRuntime.db
++      .insert(organizations)
++      .values({ name: 'Org Beta', slug: 'org-beta', createdBy: superAdminId })
++      .returning();
++
++    await ctx.adminRuntime.db
++      .update(users)
++      .set({ organizationId: orgA!.id })
++      .where(eq(users.id, viewer!.id));
++
++    const [orgBWorkspace] = await ctx.adminRuntime.db
++      .insert(workspaces)
++      .values({
++        organizationId: orgB!.id,
++        name: 'Beta Company Vault',
++        slug: 'beta-company-vault',
++        type: 'company',
++        createdBy: superAdminId,
++      })
++      .returning();
++
++    const crossOrgRes = await request(app)
++      .put(`/api/v1/admin/users/${viewer!.id}/workspaces/${orgBWorkspace!.id}`)
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('Cookie', cookieHeader(superAdminCookies))
++      .set('X-CSRF-Token', superAdminCookies.sv_csrf!)
++      .send({ role: 'member' });
++    expect(crossOrgRes.status).toBe(409);
++    expect(crossOrgRes.body.error.code).toBe('CROSS_ORGANIZATION_MEMBERSHIP_PROHIBITED');
++
++    // Clean up viewer's organizationId back to null so subsequent checks stay consistent
++    await ctx.adminRuntime.db
++      .update(workspaceMembers)
++      .set({ role: 'viewer' })
++      .where(
++        and(
++          eq(workspaceMembers.workspaceId, primaryWorkspaceId),
++          eq(workspaceMembers.userId, viewer!.id)
++        )
++      );
++  });
++
++  it('verifies PostgreSQL Migration 0005/0006 database invariants and least-privilege grants under subvault_app role', async () => {
++    const appPool = ctx.appRuntime.pool;
++
++    // 1. Verify Migration 0005 invariant: zero SECURITY DEFINER functions in `public` schema
++    const publicSecDef = await ctx.adminRuntime.pool.query(
++      `SELECT p.proname
++       FROM pg_proc p
++       JOIN pg_namespace n ON n.oid = p.pronamespace
++       WHERE n.nspname = 'public' AND p.prosecdef = true`
++    );
++    expect(publicSecDef.rows).toEqual([]);
++
++    // 2. Verify all subvault_internal functions pin search_path and execute under non-superuser subvault_app_test
++    const internalFns = await ctx.adminRuntime.pool.query(
++      `SELECT p.proname, p.prosecdef, p.proconfig
++       FROM pg_proc p
++       JOIN pg_namespace n ON n.oid = p.pronamespace
++       WHERE n.nspname = 'subvault_internal'`
++    );
++    expect(internalFns.rows.length).toBe(3);
++    for (const fn of internalFns.rows) {
++      expect(fn.prosecdef).toBe(true);
++      expect(fn.proconfig).toContain('search_path=pg_catalog, public');
++    }
++
++    // 3. Verify subvault_app_test cannot INSERT/DELETE system_settings or overwrite installation_completed
++    await expect(
++      appPool.query(
++        `INSERT INTO public.system_settings (id, installation_completed) VALUES (2, false)`
++      )
++    ).rejects.toMatchObject({ code: '42501' });
++
++    await expect(
++      appPool.query(`DELETE FROM public.system_settings WHERE id = 1`)
++    ).rejects.toMatchObject({ code: '42501' });
++
++    await expect(
++      appPool.query(`UPDATE public.system_settings SET installation_completed = false WHERE id = 1`)
++    ).rejects.toMatchObject({ code: '42501' });
++
++    // 4. Verify subvault_app_test cannot DELETE user_invitations
++    await expect(appPool.query(`DELETE FROM public.user_invitations`)).rejects.toMatchObject({
++      code: '42501',
++    });
++
++    // 5. Verify subvault_app_test cannot directly UPDATE public.users.platform_role or call admin_set_user_platform_role with a forged sessionId
++    await expect(
++      appPool.query(`UPDATE public.users SET platform_role = 'super_admin' WHERE id = $1`, [
++        superAdminId,
++      ])
++    ).rejects.toMatchObject({ code: '42501' });
++
++    await expect(
++      appPool.query(
++        `SELECT * FROM subvault_internal.admin_set_user_platform_role(
++           $1::uuid,
++           '00000000-0000-4000-8000-000000000099'::uuid,
++           $1::uuid,
++           'user',
++           'forged_session_test',
++           'test'
++         )`,
++        [superAdminId]
++      )
++    ).rejects.toMatchObject({ code: '42501' });
++  });
+ });
+diff --git a/backend/src/tests/onboarding_access_management.unit.test.ts b/backend/src/tests/onboarding_access_management.unit.test.ts
+index 7377e4c..ab7f9df 100644
+--- a/backend/src/tests/onboarding_access_management.unit.test.ts
++++ b/backend/src/tests/onboarding_access_management.unit.test.ts
+@@ -551,7 +551,9 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () =>
+ 
+     it('blocks self-deactivation and last Super Admin demotion/deactivation', async () => {
+       const saId = crypto.randomUUID();
++      const saSessionId = crypto.randomUUID();
+       const otherAdminId = crypto.randomUUID();
++      const otherSessionId = crypto.randomUUID();
+       const saRecord = {
+         id: saId,
+         email: 'only-sa@example.com',
+@@ -569,6 +571,7 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () =>
+         updateAdminUser(
+           { select: () => makeChainableSelect([saRecord]) } as unknown as SubVaultDb,
+           saId,
++          saSessionId,
+           saId,
+           { isActive: false },
+           { ipAddress: '127.0.0.1', userAgent: 'vitest', requestId: 'req_self' }
+@@ -591,6 +594,7 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () =>
+         updateAdminUser(
+           mockLastSaDb,
+           otherAdminId,
++          otherSessionId,
+           saId,
+           { platformRole: 'user' },
+           { ipAddress: '127.0.0.1', userAgent: 'vitest', requestId: 'req_last_sa' }
+@@ -613,6 +617,7 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () =>
+         updateAdminUser(
+           mockTwoSaDb,
+           otherAdminId,
++          otherSessionId,
+           saId,
+           { isActive: false },
+           { ipAddress: '127.0.0.1', userAgent: 'vitest', requestId: 'req_sa_deact' }
+@@ -622,6 +627,55 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () =>
+         code: 'SUPER_ADMIN_DEACTIVATE_REQUIRES_DEMOTION',
+       });
+     });
++
++    it('exposes role-derived RBAC matrix and rejects client-supplied permission overrides', async () => {
++      const saId = crypto.randomUUID();
++      const saSessionId = crypto.randomUUID();
++      const targetId = crypto.randomUUID();
++      const wsId = crypto.randomUUID();
++      const token = signAccessToken({ sub: saId, sid: saSessionId }, env);
++
++      const app = buildAuthAndAdminApp({
++        sessionId: saSessionId,
++        userId: saId,
++        email: 'sa@example.com',
++        fullName: 'Super Admin',
++        isActive: true,
++        suspendedAt: null,
++        platformRole: 'super_admin',
++        emailVerifiedAt: new Date(),
++        lastReauthAt: new Date(),
++        activeWorkspaceId: null,
++      });
++
++      const cookie = `sv_access=${token}`;
++      const rbacRes = await request(app).get('/api/v1/admin/rbac').set('Cookie', cookie);
++      expect(rbacRes.status).toBe(200);
++      expect(rbacRes.body.permissionModel).toBe('role_derived');
++      expect(rbacRes.body.rolePermissions.editor).toEqual(rbacRes.body.rolePermissions.member);
++      expect(rbacRes.body.rolePermissions.editor).toHaveLength(8);
++
++      // Strict Zod schema rejects direct permission override payloads
++      const tamperPatchRes = await request(app)
++        .patch(`/api/v1/admin/users/${targetId}`)
++        .set('Cookie', cookie)
++        .send({
++          fullName: 'Valid Name',
++          permissions: ['workspace:owner_ops'],
++        });
++      expect(tamperPatchRes.status).toBe(400);
++      expect(tamperPatchRes.body.error.code).toBe('VALIDATION_ERROR');
++
++      const tamperPutRes = await request(app)
++        .put(`/api/v1/admin/users/${targetId}/workspaces/${wsId}`)
++        .set('Cookie', cookie)
++        .send({
++          role: 'viewer',
++          permissions: ['subscriptions:delete'],
++        });
++      expect(tamperPutRes.status).toBe(400);
++      expect(tamperPutRes.body.error.code).toBe('VALIDATION_ERROR');
++    });
+   });
+ 
+   describe('5. Migration 0006 SQL & Privilege Invariant Checks', () => {
+@@ -656,6 +710,11 @@ describe('User Onboarding & Access Management — Unit & Security Tests', () =>
+       // All subvault_internal functions pin search_path = pg_catalog, public
+       expect(sqlText).toContain('CREATE SCHEMA IF NOT EXISTS subvault_internal');
+       expect(sqlText).toContain('SET search_path = pg_catalog, public');
++      // Ensures audit_scope column is created and triggers/grants uphold 0005 least-privilege invariants
++      expect(sqlText).toContain('ADD COLUMN IF NOT EXISTS audit_scope');
++      expect(sqlText).toContain('GRANT UPDATE (public_registration_enabled, updated_by_user_id, updated_at)');
++      expect(sqlText).toContain('REVOKE DELETE ON TABLE public.user_invitations');
++      expect(sqlText).toContain('subvault_internal.admin_set_user_platform_role(uuid, uuid, uuid, varchar, varchar, text)');
+     });
+   });
+ });
+diff --git a/backend/src/tests/p0.smtp_isolation.integration.test.ts b/backend/src/tests/p0.smtp_isolation.integration.test.ts
+index 0bca743..84c25f7 100644
+--- a/backend/src/tests/p0.smtp_isolation.integration.test.ts
++++ b/backend/src/tests/p0.smtp_isolation.integration.test.ts
+@@ -1109,11 +1109,21 @@ describe('P0 Security Fix 1 — Cross-Tenant SMTP Isolation (CRIT-01)', () => {
+       const beforeCount = systemSmtpServer.messages.length;
+       const forgedOrigin = 'https://evil-attacker.phishing.test';
+ 
+-      const resetRes = await request(appWithSystemSmtp)
++      // Disallowed cross-origin requests are blocked immediately by CSRF middleware (403)
++      const csrfBlockedRes = await request(appWithSystemSmtp)
+         .post('/api/v1/auth/forgot-password')
+         .set('Origin', forgedOrigin)
+         .set('Referer', `${forgedOrigin}/login`)
+         .send({ email: userA.email });
++      expect(csrfBlockedRes.status).toBe(403);
++
++      // Even if a request reaches the handler without Origin (or with spoofed Host/X-Forwarded-Host),
++      // the reset link is still constructed exclusively from PUBLIC_APP_URL.
++      const resetRes = await request(appWithSystemSmtp)
++        .post('/api/v1/auth/forgot-password')
++        .set('Host', 'evil-attacker.phishing.test')
++        .set('X-Forwarded-Host', 'evil-attacker.phishing.test')
++        .send({ email: userA.email });
+ 
+       expect(resetRes.status).toBe(200);
+       expect(resetRes.body.data.accepted).toBe(true);
+@@ -1179,7 +1189,8 @@ describe('P0 Security Fix 1 — Cross-Tenant SMTP Isolation (CRIT-01)', () => {
+ 
+     const res = await request(appNoPublicUrl)
+       .post('/api/v1/auth/forgot-password')
+-      .set('Origin', 'https://attacker-should-be-ignored.test')
++      .set('Origin', TRUSTED_ORIGIN)
++      .set('X-Forwarded-Host', 'attacker-should-be-ignored.test')
+       .send({ email: userA.email });
+ 
+     expect(res.status).toBe(200);
+diff --git a/src/components/settings/UsersManagementSection.tsx b/src/components/settings/UsersManagementSection.tsx
+index 48fb0d6..2b6b650 100644
+--- a/src/components/settings/UsersManagementSection.tsx
++++ b/src/components/settings/UsersManagementSection.tsx
+@@ -4,17 +4,23 @@ import {
+   Ban,
+   Check,
+   CheckCircle2,
++  ChevronDown,
+   ChevronLeft,
+   ChevronRight,
++  ChevronUp,
+   Copy,
+   Globe,
++  KeyRound,
+   Link2,
+   Loader2,
+   Mail,
+   Pencil,
++  Plus,
++  RotateCcw,
+   Search,
+   Shield,
+   ShieldCheck,
++  Trash2,
+   UserCheck,
+   UserPlus,
+   Users,
+@@ -32,6 +38,7 @@ import {
+   InvitationLifecycleStatus,
+   PaginationMeta,
+   PlatformRole,
++  WorkspaceRole,
+ } from '../../types/subvault';
+ import { ConfirmDialog } from '../common/ConfirmDialog';
+ 
+@@ -43,9 +50,15 @@ const WORKSPACE_ROLE_OPTIONS: { value: InvitableWorkspaceRole; label: string; la
+   { value: 'viewer', label: 'Viewer', labelAr: 'مشاهد' },
+ ];
+ 
+-const WORKSPACE_ROLE_SUMMARY: Record<InvitableWorkspaceRole, string> = {
++const ALL_WORKSPACE_ROLE_OPTIONS: { value: WorkspaceRole; label: string; labelAr: string }[] = [
++  { value: 'owner', label: 'Owner', labelAr: 'مالك' },
++  ...WORKSPACE_ROLE_OPTIONS,
++];
++
++const WORKSPACE_ROLE_SUMMARY: Record<WorkspaceRole, string> = {
++  owner: 'Full control over workspace, members, billing, secrets, KEK rotation, and deletion',
+   admin: 'Manage workspace members, settings, catalog, subscriptions, finance, and notifications',
+-  editor: 'Create and manage subscriptions, assets, and catalog items',
++  editor: 'Standard operational permissions (same 8 permissions as Member under baseline policy)',
+   finance: 'View subscriptions and manage financial records and reports',
+   member: 'Create and update subscriptions, assets, and catalog entries',
+   viewer: 'Read-only access to workspace subscriptions and reports',
+@@ -101,6 +114,9 @@ export const UsersManagementSection: React.FC = () => {
+   const [inviteStatusFilter, setInviteStatusFilter] = useState<'all' | InvitationLifecycleStatus>('all');
+   const [invitePage, setInvitePage] = useState(1);
+   const [workspaceOptions, setWorkspaceOptions] = useState<AdminWorkspaceOptionDto[]>([]);
++  const [rolePermissionsMatrix, setRolePermissionsMatrix] = useState<
++    Record<WorkspaceRole, string[]> | null
++  >(null);
+ 
+   // Feedback banner
+   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+@@ -125,17 +141,25 @@ export const UsersManagementSection: React.FC = () => {
+   const [inviteSubmitting, setInviteSubmitting] = useState(false);
+   const [inviteModalError, setInviteModalError] = useState('');
+ 
+-  // Edit User Modal
++  // Edit User Modal (profile + platform role + workspace roles + role-derived permission inspection)
+   const [editingUser, setEditingUser] = useState<AdminUserDto | null>(null);
+   const [editFullName, setEditFullName] = useState('');
+   const [editPlatformRole, setEditPlatformRole] = useState<PlatformRole>('user');
++  const [editMemberships, setEditMemberships] = useState<Record<string, WorkspaceRole>>({});
++  const [removedWorkspaceIds, setRemovedWorkspaceIds] = useState<Set<string>>(new Set());
++  const [expandedPermissionWsId, setExpandedPermissionWsId] = useState<string | null>(null);
++  const [addWorkspaceId, setAddWorkspaceId] = useState('');
++  const [addWorkspaceRole, setAddWorkspaceRole] = useState<WorkspaceRole>('member');
+   const [editSaving, setEditSaving] = useState(false);
+   const [editModalError, setEditModalError] = useState('');
+ 
+   // Confirmation dialogs
+   const [confirmDeactivateUser, setConfirmDeactivateUser] = useState<AdminUserDto | null>(null);
+   const [confirmRevokeInvite, setConfirmRevokeInvite] = useState<AdminInvitationDto | null>(null);
+-  const [confirmDemoteSave, setConfirmDemoteSave] = useState(false);
++  const [confirmPrivilegeChange, setConfirmPrivilegeChange] = useState<{
++    title: string;
++    body: string;
++  } | null>(null);
+ 
+   const showBanner = (type: 'success' | 'error', text: string) => {
+     setBanner({ type, text });
+@@ -155,8 +179,9 @@ export const UsersManagementSection: React.FC = () => {
+ 
+   const loadWorkspaces = useCallback(async () => {
+     try {
+-      const list = await subVaultRepository.listAdminWorkspaces();
+-      setWorkspaceOptions(list);
++      const res = await subVaultRepository.listAdminWorkspacesWithRbac();
++      setWorkspaceOptions(res.items);
++      setRolePermissionsMatrix(res.rolePermissions);
+     } catch {
+       // Non-critical lookup
+     }
+@@ -247,29 +272,89 @@ export const UsersManagementSection: React.FC = () => {
+   };
+ 
+   const openEditUser = (u: AdminUserDto) => {
++    const initialMemberships: Record<string, WorkspaceRole> = {};
++    for (const ws of u.workspaces) {
++      initialMemberships[ws.workspaceId] = ws.role;
++    }
+     setEditingUser(u);
+     setEditFullName(u.fullName);
+     setEditPlatformRole(u.platformRole);
++    setEditMemberships(initialMemberships);
++    setRemovedWorkspaceIds(new Set());
++    setExpandedPermissionWsId(null);
++    setAddWorkspaceId('');
++    setAddWorkspaceRole('member');
+     setEditModalError('');
++    setConfirmPrivilegeChange(null);
++  };
++
++  const buildEditUserPayload = () => {
++    if (!editingUser) return null;
++    const origMap = new Map(editingUser.workspaces.map((w) => [w.workspaceId, w.role]));
++    const workspaceMemberships: Array<{ workspaceId: string; role: WorkspaceRole }> = [];
++    const removeIds: string[] = [];
++
++    for (const wsId of removedWorkspaceIds) {
++      if (origMap.has(wsId)) {
++        removeIds.push(wsId);
++      }
++    }
++
++    for (const [wsId, role] of Object.entries(editMemberships)) {
++      if (removedWorkspaceIds.has(wsId)) continue;
++      const prevRole = origMap.get(wsId);
++      if (!prevRole || prevRole !== role) {
++        workspaceMemberships.push({ workspaceId: wsId, role });
++      }
++    }
++
++    const payload: {
++      fullName?: string;
++      platformRole?: PlatformRole;
++      workspaceMemberships?: Array<{ workspaceId: string; role: WorkspaceRole }>;
++      removeWorkspaceIds?: string[];
++    } = {};
++
++    if (editFullName.trim() !== editingUser.fullName) {
++      payload.fullName = editFullName.trim();
++    }
++    if (editPlatformRole !== editingUser.platformRole) {
++      payload.platformRole = editPlatformRole;
++    }
++    if (workspaceMemberships.length > 0) {
++      payload.workspaceMemberships = workspaceMemberships;
++    }
++    if (removeIds.length > 0) {
++      payload.removeWorkspaceIds = removeIds;
++    }
++
++    return payload;
+   };
+ 
+   const commitEditUser = async () => {
+     if (!editingUser) return;
++    const payload = buildEditUserPayload();
++    if (!payload || Object.keys(payload).length === 0) {
++      setEditingUser(null);
++      setConfirmPrivilegeChange(null);
++      return;
++    }
++
+     setEditSaving(true);
+     setEditModalError('');
+     try {
+-      await subVaultRepository.updateAdminUser(editingUser.id, {
+-        fullName: editFullName.trim(),
+-        platformRole: editPlatformRole,
+-      });
++      await subVaultRepository.updateAdminUser(editingUser.id, payload);
+       setEditingUser(null);
+-      setConfirmDemoteSave(false);
++      setConfirmPrivilegeChange(null);
+       await loadUsers();
+       showBanner(
+         'success',
+-        lang === 'ar' ? 'تم تحديث بيانات المستخدم بنجاح.' : 'User account updated successfully.'
++        lang === 'ar'
++          ? 'تم تحديث بيانات المستخدم وصلاحيات المساحات بنجاح.'
++          : 'User account and workspace access updated successfully.'
+       );
+     } catch (err) {
++      setConfirmPrivilegeChange(null);
+       setEditModalError(err instanceof Error ? err.message : 'Failed to update user.');
+     } finally {
+       setEditSaving(false);
+@@ -280,16 +365,100 @@ export const UsersManagementSection: React.FC = () => {
+     e.preventDefault();
+     if (!editingUser) return;
+     if (editFullName.trim().length < 2) {
+-      setEditModalError(lang === 'ar' ? 'الاسم الكامل قصير جدًا.' : 'Full name must be at least 2 characters.');
++      setEditModalError(
++        lang === 'ar' ? 'الاسم الكامل قصير جدًا.' : 'Full name must be at least 2 characters.'
++      );
+       return;
+     }
+-    if (editingUser.platformRole === 'super_admin' && editPlatformRole === 'user') {
+-      setConfirmDemoteSave(true);
++
++    const isDemotingSuperAdmin =
++      editingUser.platformRole === 'super_admin' && editPlatformRole === 'user';
++    const ownerImpactNames = editingUser.workspaces
++      .filter((ws) => {
++        if (ws.role !== 'owner') return false;
++        if (removedWorkspaceIds.has(ws.workspaceId)) return true;
++        return editMemberships[ws.workspaceId] !== 'owner';
++      })
++      .map((ws) => ws.workspaceName);
++
++    if (isDemotingSuperAdmin || ownerImpactNames.length > 0) {
++      const title = isDemotingSuperAdmin
++        ? lang === 'ar'
++          ? 'تأكيد خفض الصلاحيات الحساسة'
++          : 'Confirm Privilege Downgrade'
++        : lang === 'ar'
++          ? 'تأكيد تعديل ملكية مساحة العمل'
++          : 'Confirm Workspace Owner Change';
++
++      const parts: string[] = [];
++      if (isDemotingSuperAdmin) {
++        parts.push(
++          lang === 'ar'
++            ? `سيتم إزالة صلاحيات المشرف العام من ${editingUser.email}.`
++            : `${editingUser.email} will lose platform-wide Super Administrator privileges.`
++        );
++      }
++      if (ownerImpactNames.length > 0) {
++        parts.push(
++          lang === 'ar'
++            ? `سيتم تغيير أو إزالة دور المالك في: ${ownerImpactNames.join('، ')}.`
++            : `Workspace owner access will be removed or downgraded for: ${ownerImpactNames.join(', ')}.`
++        );
++      }
++
++      setConfirmPrivilegeChange({
++        title,
++        body: parts.join(' '),
++      });
+       return;
+     }
++
+     await commitEditUser();
+   };
+ 
++  const handleStageAddWorkspace = () => {
++    if (!addWorkspaceId) return;
++    setEditMemberships((prev) => ({
++      ...prev,
++      [addWorkspaceId]: addWorkspaceRole,
++    }));
++    setRemovedWorkspaceIds((prev) => {
++      const next = new Set(prev);
++      next.delete(addWorkspaceId);
++      return next;
++    });
++    setAddWorkspaceId('');
++    setAddWorkspaceRole('member');
++  };
++
++  const handleStageRemoveWorkspace = (workspaceId: string) => {
++    setRemovedWorkspaceIds((prev) => {
++      const next = new Set(prev);
++      next.add(workspaceId);
++      return next;
++    });
++    if (editingUser && !editingUser.workspaces.some((w) => w.workspaceId === workspaceId)) {
++      setEditMemberships((prev) => {
++        const copy = { ...prev };
++        delete copy[workspaceId];
++        return copy;
++      });
++      setRemovedWorkspaceIds((prev) => {
++        const next = new Set(prev);
++        next.delete(workspaceId);
++        return next;
++      });
++    }
++  };
++
++  const handleUndoRemoveWorkspace = (workspaceId: string) => {
++    setRemovedWorkspaceIds((prev) => {
++      const next = new Set(prev);
++      next.delete(workspaceId);
++      return next;
++    });
++  };
++
+   const handleToggleUserStatus = async (target: AdminUserDto) => {
+     if (target.isActive) {
+       setConfirmDeactivateUser(target);
+@@ -1155,10 +1324,10 @@ export const UsersManagementSection: React.FC = () => {
+           role="dialog"
+           aria-modal="true"
+         >
+-          <div className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] p-6 shadow-2xl">
++          <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#141418] p-6 shadow-2xl">
+             <div className="flex items-center justify-between gap-2 pb-3 border-b border-zinc-100 dark:border-white/[0.06]">
+               <h3 className="text-base font-semibold text-zinc-900 dark:text-white">
+-                {lang === 'ar' ? 'تعديل حساب المستخدم' : 'Edit User Account'}
++                {lang === 'ar' ? 'تعديل حساب المستخدم والصلاحيات' : 'Edit User Account & Access'}
+               </h3>
+               <button
+                 type="button"
+@@ -1177,12 +1346,30 @@ export const UsersManagementSection: React.FC = () => {
+             )}
+ 
+             <form onSubmit={handleEditUserSubmit} className="mt-4 space-y-4">
+-              <div>
+-                <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">
+-                  {lang === 'ar' ? 'البريد الإلكتروني' : 'Email'}
+-                </label>
+-                <div className="rounded-xl border border-zinc-200/80 dark:border-white/[0.06] bg-zinc-100/70 dark:bg-white/[0.03] px-3 py-2 font-mono text-xs text-zinc-600 dark:text-zinc-300">
+-                  {editingUser.email}
++              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
++                <div>
++                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">
++                    {lang === 'ar' ? 'البريد الإلكتروني' : 'Email'}
++                  </label>
++                  <div className="rounded-xl border border-zinc-200/80 dark:border-white/[0.06] bg-zinc-100/70 dark:bg-white/[0.03] px-3 py-2 font-mono text-xs text-zinc-600 dark:text-zinc-300 truncate">
++                    {editingUser.email}
++                  </div>
++                </div>
++
++                <div>
++                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">
++                    {lang === 'ar' ? 'صلاحية النظام' : 'Platform Role'}
++                  </label>
++                  <select
++                    value={editPlatformRole}
++                    onChange={(e) => setEditPlatformRole(e.target.value as PlatformRole)}
++                    className={inputClass}
++                  >
++                    <option value="user">{lang === 'ar' ? 'مستخدم قياسي' : 'Standard User'}</option>
++                    <option value="super_admin">
++                      {lang === 'ar' ? 'مشرف عام (Super Admin)' : 'Super Administrator'}
++                    </option>
++                  </select>
+                 </div>
+               </div>
+ 
+@@ -1199,22 +1386,6 @@ export const UsersManagementSection: React.FC = () => {
+                   onChange={(e) => setEditFullName(e.target.value)}
+                   className={inputClass}
+                 />
+-              </div>
+-
+-              <div>
+-                <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1.5">
+-                  {lang === 'ar' ? 'صلاحية النظام' : 'Platform Role'}
+-                </label>
+-                <select
+-                  value={editPlatformRole}
+-                  onChange={(e) => setEditPlatformRole(e.target.value as PlatformRole)}
+-                  className={inputClass}
+-                >
+-                  <option value="user">{lang === 'ar' ? 'مستخدم قياسي' : 'Standard User'}</option>
+-                  <option value="super_admin">
+-                    {lang === 'ar' ? 'مشرف عام (Super Admin)' : 'Super Administrator'}
+-                  </option>
+-                </select>
+                 <p className="mt-1 text-[11px] text-zinc-400">
+                   {lang === 'ar'
+                     ? 'يحمي النظام آخر مشرف عام نشط من خفض الصلاحية أو التعطيل.'
+@@ -1222,21 +1393,214 @@ export const UsersManagementSection: React.FC = () => {
+                 </p>
+               </div>
+ 
+-              {editingUser.workspaces.length > 0 && (
+-                <div>
+-                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1.5">
+-                    {lang === 'ar' ? 'مساحات العمل المرتبطة' : 'Workspace Memberships'}
+-                  </label>
+-                  <ul className="space-y-1 rounded-xl border border-zinc-200/80 dark:border-white/[0.06] bg-zinc-50/70 dark:bg-white/[0.02] p-2.5 text-xs">
+-                    {editingUser.workspaces.map((ws) => (
+-                      <li key={ws.workspaceId} className="flex items-center justify-between">
+-                        <span className="text-zinc-800 dark:text-zinc-200 truncate">{ws.workspaceName}</span>
+-                        <span className="font-mono text-[11px] text-zinc-500 capitalize">{ws.role}</span>
+-                      </li>
+-                    ))}
+-                  </ul>
++              {/* Workspace Roles & Role-Derived Permissions */}
++              <div className="space-y-2.5 pt-2 border-t border-zinc-100 dark:border-white/[0.06]">
++                <div className="flex items-center justify-between gap-2">
++                  <div className="flex items-center gap-1.5">
++                    <KeyRound className="h-3.5 w-3.5 text-[#8B5CF6]" />
++                    <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
++                      {lang === 'ar'
++                        ? 'أدوار مساحات العمل والصلاحيات المشتقة'
++                        : 'Workspace Roles & Derived Permissions'}
++                    </span>
++                  </div>
+                 </div>
+-              )}
++                <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
++                  {lang === 'ar'
++                    ? 'تُشتق الصلاحيات تلقائيًا وبشكل صارم من دور مساحة العمل (RBAC مشتق من الدور دون تجاوزات فردية). يتمتع المحرر والعضو بنفس الصلاحيات التشغيلية الـ 8.'
++                    : 'Permissions are strictly derived from the assigned workspace role on the server (no per-user overrides). Editor and Member share the 8-permission baseline.'}
++                </p>
++
++                <div className="space-y-2">
++                  {Object.keys(editMemberships).length === 0 ? (
++                    <div className="rounded-xl border border-dashed border-zinc-200 dark:border-white/10 px-3 py-3 text-center text-[11px] text-zinc-500 dark:text-zinc-400">
++                      {lang === 'ar'
++                        ? 'لا توجد عضويات مساحات عمل نشطة لهذا المستخدم.'
++                        : 'No active workspace memberships assigned.'}
++                    </div>
++                  ) : (
++                    Object.entries(editMemberships).map(([wsId, role]) => {
++                      const existingMeta = editingUser.workspaces.find(
++                        (w) => w.workspaceId === wsId
++                      );
++                      const wsOption = workspaceOptions.find((w) => w.id === wsId);
++                      const wsName = existingMeta?.workspaceName ?? wsOption?.name ?? wsId;
++                      const wsType = existingMeta?.workspaceType ?? wsOption?.type ?? 'company';
++                      const isRemoved = removedWorkspaceIds.has(wsId);
++                      const isExpanded = expandedPermissionWsId === wsId;
++                      const permsForRole =
++                        rolePermissionsMatrix?.[role] ?? existingMeta?.permissions ?? [];
++
++                      return (
++                        <div
++                          key={wsId}
++                          className={`rounded-xl border p-3 transition-colors ${
++                            isRemoved
++                              ? 'border-red-500/30 bg-red-500/[0.04]'
++                              : 'border-zinc-200/80 dark:border-white/[0.08] bg-zinc-50/70 dark:bg-white/[0.02]'
++                          }`}
++                        >
++                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
++                            <div className="min-w-0">
++                              <div className="flex items-center gap-2">
++                                <span
++                                  className={`text-xs font-medium truncate ${
++                                    isRemoved
++                                      ? 'line-through text-zinc-400'
++                                      : 'text-zinc-900 dark:text-white'
++                                  }`}
++                                >
++                                  {wsName}
++                                </span>
++                                <span className="text-[10px] uppercase tracking-wider text-zinc-400 font-mono">
++                                  {wsType}
++                                </span>
++                              </div>
++                              <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
++                                {isRemoved
++                                  ? lang === 'ar'
++                                    ? 'مجدول للإزالة عند الحفظ'
++                                    : 'Marked for removal on save'
++                                  : WORKSPACE_ROLE_SUMMARY[role]}
++                              </p>
++                            </div>
++
++                            <div className="flex items-center gap-1.5 shrink-0">
++                              {!isRemoved && (
++                                <select
++                                  aria-label={`Role for ${wsName}`}
++                                  value={role}
++                                  onChange={(e) =>
++                                    setEditMemberships((prev) => ({
++                                      ...prev,
++                                      [wsId]: e.target.value as WorkspaceRole,
++                                    }))
++                                  }
++                                  className="rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1B1B21] px-2.5 py-1.5 text-xs text-zinc-900 dark:text-white focus:border-[#8B5CF6] focus:outline-none"
++                                >
++                                  {ALL_WORKSPACE_ROLE_OPTIONS.map((opt) => (
++                                    <option key={opt.value} value={opt.value}>
++                                      {lang === 'ar' ? opt.labelAr : opt.label}
++                                    </option>
++                                  ))}
++                                </select>
++                              )}
++
++                              <button
++                                type="button"
++                                onClick={() =>
++                                  setExpandedPermissionWsId(isExpanded ? null : wsId)
++                                }
++                                className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-200 dark:border-white/10 px-2 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/5"
++                                title="Inspect role-derived permissions"
++                              >
++                                <span className="font-mono tabular-nums">{permsForRole.length}</span>
++                                {isExpanded ? (
++                                  <ChevronUp className="h-3 w-3" />
++                                ) : (
++                                  <ChevronDown className="h-3 w-3" />
++                                )}
++                              </button>
++
++                              {isRemoved ? (
++                                <button
++                                  type="button"
++                                  onClick={() => handleUndoRemoveWorkspace(wsId)}
++                                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-200 dark:border-white/10 px-2 text-[11px] text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/5"
++                                  title="Undo removal"
++                                >
++                                  <RotateCcw className="h-3 w-3" />
++                                </button>
++                              ) : (
++                                <button
++                                  type="button"
++                                  onClick={() => handleStageRemoveWorkspace(wsId)}
++                                  className="inline-flex h-7 items-center justify-center rounded-lg border border-red-500/25 px-2 text-red-600 dark:text-red-400 hover:bg-red-500/10"
++                                  aria-label={`Remove from ${wsName}`}
++                                  title="Remove workspace access"
++                                >
++                                  <Trash2 className="h-3 w-3" />
++                                </button>
++                              )}
++                            </div>
++                          </div>
++
++                          {isExpanded && !isRemoved && (
++                            <div className="mt-2.5 border-t border-zinc-200/70 dark:border-white/[0.06] pt-2">
++                              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
++                                {lang === 'ar'
++                                  ? `الصلاحيات الفعلية لدور ${role}`
++                                  : `Effective Permissions (${role})`}
++                              </div>
++                              <div className="grid grid-cols-2 gap-1 font-mono text-[10px] text-zinc-600 dark:text-zinc-300">
++                                {permsForRole.map((perm) => (
++                                  <div key={perm} className="flex items-center gap-1 truncate">
++                                    <Check className="h-2.5 w-2.5 shrink-0 text-emerald-500" />
++                                    <span className="truncate">{perm}</span>
++                                  </div>
++                                ))}
++                              </div>
++                            </div>
++                          )}
++                        </div>
++                      );
++                    })
++                  )}
++                </div>
++
++                {/* Add Workspace Membership Row */}
++                {(() => {
++                  const availableWorkspaces = workspaceOptions.filter(
++                    (ws) => !(ws.id in editMemberships) || removedWorkspaceIds.has(ws.id)
++                  );
++                  if (availableWorkspaces.length === 0) return null;
++                  return (
++                    <div className="rounded-xl border border-dashed border-zinc-200 dark:border-white/10 bg-zinc-50/40 dark:bg-white/[0.01] p-2.5">
++                      <div className="mb-1.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
++                        {lang === 'ar' ? 'إضافة إلى مساحة عمل' : 'Assign Additional Workspace'}
++                      </div>
++                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
++                        <select
++                          aria-label="Select workspace to add"
++                          value={addWorkspaceId}
++                          onChange={(e) => setAddWorkspaceId(e.target.value)}
++                          className={`${inputClass} flex-1`}
++                        >
++                          <option value="">
++                            {lang === 'ar' ? 'اختر مساحة عمل...' : 'Select workspace...'}
++                          </option>
++                          {availableWorkspaces.map((ws) => (
++                            <option key={ws.id} value={ws.id}>
++                              {ws.name} ({ws.type})
++                            </option>
++                          ))}
++                        </select>
++                        <select
++                          aria-label="Select role for added workspace"
++                          value={addWorkspaceRole}
++                          onChange={(e) => setAddWorkspaceRole(e.target.value as WorkspaceRole)}
++                          className="rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#1B1B21] px-2.5 py-2 text-xs text-zinc-900 dark:text-white focus:border-[#8B5CF6] focus:outline-none sm:w-32"
++                        >
++                          {ALL_WORKSPACE_ROLE_OPTIONS.map((opt) => (
++                            <option key={opt.value} value={opt.value}>
++                              {lang === 'ar' ? opt.labelAr : opt.label}
++                            </option>
++                          ))}
++                        </select>
++                        <button
++                          type="button"
++                          disabled={!addWorkspaceId}
++                          onClick={handleStageAddWorkspace}
++                          className="inline-flex h-8 items-center justify-center gap-1 rounded-xl border border-[#8B5CF6]/40 bg-[#8B5CF6]/10 px-3 text-xs font-medium text-[#7C3AED] dark:text-[#A78BFA] hover:bg-[#8B5CF6]/20 disabled:opacity-40 whitespace-nowrap"
++                        >
++                          <Plus className="h-3.5 w-3.5" />
++                          <span>{lang === 'ar' ? 'إضافة' : 'Add'}</span>
++                        </button>
++                      </div>
++                    </div>
++                  );
++                })()}
++              </div>
+ 
+               <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-100 dark:border-white/[0.06]">
+                 <button
+@@ -1328,18 +1692,12 @@ export const UsersManagementSection: React.FC = () => {
+       />
+ 
+       <ConfirmDialog
+-        open={confirmDemoteSave}
+-        title={lang === 'ar' ? 'خفض صلاحية المشرف العام؟' : 'Demote Super Administrator?'}
+-        body={
+-          editingUser
+-            ? lang === 'ar'
+-              ? `سيتم إزالة صلاحيات المشرف العام من ${editingUser.email} وتحويله إلى مستخدم قياسي.`
+-              : `${editingUser.email} will lose platform-wide Super Administrator privileges.`
+-            : ''
+-        }
+-        confirmLabel={lang === 'ar' ? 'تأكيد خفض الصلاحية' : 'Confirm Demotion'}
++        open={confirmPrivilegeChange !== null}
++        title={confirmPrivilegeChange?.title ?? ''}
++        body={confirmPrivilegeChange?.body ?? ''}
++        confirmLabel={lang === 'ar' ? 'تأكيد التعديل' : 'Confirm Changes'}
+         danger
+-        onCancel={() => setConfirmDemoteSave(false)}
++        onCancel={() => setConfirmPrivilegeChange(null)}
+         onConfirm={() => void commitEditUser()}
+       />
+     </div>
+diff --git a/src/services/storageRepository.ts b/src/services/storageRepository.ts
+index 8ef9867..ee14461 100644
+--- a/src/services/storageRepository.ts
++++ b/src/services/storageRepository.ts
+@@ -3,6 +3,7 @@ import {
+   AdminSystemSettingsDto,
+   AdminUserDto,
+   AdminWorkspaceOptionDto,
++  AdminWorkspacesResponse,
+   AppSettings,
+   AuthUser,
+   Category,
+@@ -23,6 +24,7 @@ import {
+   Subscription,
+   SubVaultDatabase,
+   SystemSetupStatus,
++  WorkspaceRole,
+   WorkspaceSummary,
+ } from '../types/subvault';
+ import { apiDownloadBlob, apiRequest } from './apiClient';
+@@ -156,6 +158,7 @@ export interface ISubVaultRepository {
+     publicRegistrationEnabled: boolean;
+   }): Promise<AdminSystemSettingsDto>;
+   listAdminWorkspaces(): Promise<AdminWorkspaceOptionDto[]>;
++  listAdminWorkspacesWithRbac(): Promise<AdminWorkspacesResponse>;
+   listAdminUsers(params: {
+     q?: string;
+     role?: 'all' | PlatformRole;
+@@ -169,9 +172,21 @@ export interface ISubVaultRepository {
+       fullName?: string;
+       isActive?: boolean;
+       platformRole?: PlatformRole;
++      workspaceMemberships?: Array<{ workspaceId: string; role: WorkspaceRole }>;
++      removeWorkspaceIds?: string[];
+       reason?: string;
+     }
+   ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }>;
++  setAdminUserWorkspaceRole(
++    userId: string,
++    workspaceId: string,
++    role: WorkspaceRole,
++    reason?: string
++  ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }>;
++  removeAdminUserWorkspace(
++    userId: string,
++    workspaceId: string
++  ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }>;
+   listAdminInvitations(params: {
+     q?: string;
+     status?: 'all' | InvitationLifecycleStatus;
+@@ -998,10 +1013,14 @@ class RestApiSubVaultRepository implements ISubVaultRepository {
+   }
+ 
+   async listAdminWorkspaces(): Promise<AdminWorkspaceOptionDto[]> {
+-    const res = await apiRequest<{ items: AdminWorkspaceOptionDto[] }>('/api/v1/admin/workspaces');
++    const res = await this.listAdminWorkspacesWithRbac();
+     return res.items;
+   }
+ 
++  async listAdminWorkspacesWithRbac(): Promise<AdminWorkspacesResponse> {
++    return apiRequest<AdminWorkspacesResponse>('/api/v1/admin/workspaces');
++  }
++
+   async listAdminUsers(params: {
+     q?: string;
+     role?: 'all' | PlatformRole;
+@@ -1027,6 +1046,8 @@ class RestApiSubVaultRepository implements ISubVaultRepository {
+       fullName?: string;
+       isActive?: boolean;
+       platformRole?: PlatformRole;
++      workspaceMemberships?: Array<{ workspaceId: string; role: WorkspaceRole }>;
++      removeWorkspaceIds?: string[];
+       reason?: string;
+     }
+   ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }> {
+@@ -1039,6 +1060,33 @@ class RestApiSubVaultRepository implements ISubVaultRepository {
+     );
+   }
+ 
++  async setAdminUserWorkspaceRole(
++    userId: string,
++    workspaceId: string,
++    role: WorkspaceRole,
++    reason?: string
++  ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }> {
++    return apiRequest<{ user: AdminUserDto; revokedSessionsCount: number }>(
++      `/api/v1/admin/users/${encodeURIComponent(userId)}/workspaces/${encodeURIComponent(workspaceId)}`,
++      {
++        method: 'PUT',
++        body: { role, ...(reason ? { reason } : {}) },
++      }
++    );
++  }
++
++  async removeAdminUserWorkspace(
++    userId: string,
++    workspaceId: string
++  ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }> {
++    return apiRequest<{ user: AdminUserDto; revokedSessionsCount: number }>(
++      `/api/v1/admin/users/${encodeURIComponent(userId)}/workspaces/${encodeURIComponent(workspaceId)}`,
++      {
++        method: 'DELETE',
++      }
++    );
++  }
++
+   async listAdminInvitations(params: {
+     q?: string;
+     status?: 'all' | InvitationLifecycleStatus;
+diff --git a/src/types/subvault.ts b/src/types/subvault.ts
+index ece4043..5cba7f5 100644
+--- a/src/types/subvault.ts
++++ b/src/types/subvault.ts
+@@ -301,6 +301,7 @@ export interface AdminUserWorkspaceMembershipDto {
+   workspaceName: string;
+   workspaceType: 'personal' | 'company';
+   role: WorkspaceRole;
++  permissions: string[];
+ }
+ 
+ export interface AdminUserDto {
+@@ -352,6 +353,12 @@ export interface AdminWorkspaceOptionDto {
+   type: 'personal' | 'company';
+ }
+ 
++export interface AdminWorkspacesResponse {
++  items: AdminWorkspaceOptionDto[];
++  permissionModel: 'role_derived';
++  rolePermissions: Record<WorkspaceRole, string[]>;
++}
++
+ export interface PaginationMeta {
+   page: number;
+   pageSize: number;
 -- 
 2.34.1
 
