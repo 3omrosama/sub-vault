@@ -8,6 +8,7 @@ import type { DbRuntime } from './db/index.js';
 import { createCsrfMiddleware } from './middleware/csrf.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { requestIdMiddleware } from './middleware/requestId.js';
+import { createAdminRouter } from './modules/admin/admin.routes.js';
 import { createAuthRouter } from './modules/auth/auth.routes.js';
 import { createAssetsRouter } from './modules/assets/assets.routes.js';
 import { createAttachmentsRouter } from './modules/attachments/attachments.routes.js';
@@ -15,6 +16,10 @@ import { createCatalogRouter } from './modules/catalog/catalog.routes.js';
 import { createFinanceRouter } from './modules/finance/finance.routes.js';
 import { createMigrationRouter } from './modules/migration/migration.routes.js';
 import { createNotificationsRouter } from './modules/notifications/notifications.routes.js';
+import {
+  createOnboardingInvitationsRouter,
+  createSetupRouter,
+} from './modules/onboarding/onboarding.routes.js';
 import { createSubscriptionsRouter } from './modules/subscriptions/subscriptions.routes.js';
 import {
   createInvitationsRouter,
@@ -84,6 +89,11 @@ export function createApp(deps: { env: AppEnv; dbRuntime: DbRuntime }): Express 
 
   // Health & readiness probes
   app.use('/api/v1/health', createHealthRouter(dbRuntime.pool));
+
+  // First Installation, Onboarding Invitations, & Super Admin Access Management
+  app.use('/api/v1/setup', createSetupRouter(dbRuntime.db, env));
+  app.use('/api/v1/onboarding/invitations', createOnboardingInvitationsRouter(dbRuntime.db, env));
+  app.use('/api/v1/admin', createAdminRouter(dbRuntime.db, env));
 
   // Authentication, Sessions, Workspaces, Invitations & RBAC
   app.use('/api/v1/auth', createAuthRouter(dbRuntime.db, env, storage));

@@ -195,6 +195,56 @@ export async function applyAppRolePrivileges(
       `REVOKE ALL ON FUNCTION public.subvault_change_platform_role(uuid, uuid, uuid, varchar, varchar, text) FROM PUBLIC, ${roleIdent}`
     );
   }
+
+  // Restrict system_settings to prevent app role from deleting or mutating installation lock directly
+  const sysSettingsExists = await client.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_name = 'system_settings'
+     ) AS exists`
+  );
+  if (sysSettingsExists.rows[0]?.exists) {
+    await client.query(`REVOKE INSERT, UPDATE, DELETE ON TABLE public.system_settings FROM ${roleIdent}`);
+    await client.query(`GRANT SELECT ON TABLE public.system_settings TO ${roleIdent}`);
+    await client.query(
+      `GRANT UPDATE (public_registration_enabled, updated_by_user_id, updated_at) ON TABLE public.system_settings TO ${roleIdent}`
+    );
+  }
+
+  // Grant narrowly scoped EXECUTE on subvault_internal onboarding/admin routines when schema exists
+  const internalSchemaExists = await client.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM information_schema.schemata
+       WHERE schema_name = 'subvault_internal'
+     ) AS exists`
+  );
+  if (internalSchemaExists.rows[0]?.exists) {
+    await client.query(`REVOKE ALL ON SCHEMA subvault_internal FROM PUBLIC`);
+    await client.query(`GRANT USAGE ON SCHEMA subvault_internal TO ${roleIdent}`);
+
+    const internalFns = await client.query<{ proname: string }>(
+      `SELECT p.proname
+       FROM pg_catalog.pg_proc p
+       JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'subvault_internal'`
+    );
+    const presentInternal = new Set(internalFns.rows.map((r) => r.proname));
+    if (presentInternal.has('complete_first_installation')) {
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION subvault_internal.complete_first_installation(public.citext, text, varchar, varchar, varchar, varchar) TO ${roleIdent}`
+      );
+    }
+    if (presentInternal.has('admin_set_user_platform_role')) {
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION subvault_internal.admin_set_user_platform_role(uuid, uuid, varchar, varchar, text) TO ${roleIdent}`
+      );
+    }
+    if (presentInternal.has('accept_user_invitation')) {
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION subvault_internal.accept_user_invitation(char, varchar, text, varchar, varchar, varchar) TO ${roleIdent}`
+      );
+    }
+  }
 }
 
 /**

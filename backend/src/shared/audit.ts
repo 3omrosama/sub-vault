@@ -1,9 +1,9 @@
 import type { Request } from 'express';
-import { withGlobalAuditTx, type SubVaultDb } from '../db/index.js';
+import { withGlobalAuditTx, withPlatformAuditTx, type SubVaultDb } from '../db/index.js';
 import { auditLogs } from '../db/schema/index.js';
 
 const SENSITIVE_KEY_PATTERN =
-  /(password|secret|token|apikey|cvv|cvc|pan|cardnumber|privatekey|totp|wrappeddek|ciphertext)/i;
+  /(password|secret|token|apikey|cvv|cvc|pan|cardnumber|privatekey|totp|wrappeddek|ciphertext|inviteurl)/i;
 
 export function redactAuditPayload(
   value: Record<string, unknown> | null | undefined
@@ -45,6 +45,7 @@ export function extractRequestMeta(req: Request): RequestMeta {
 
 export interface AuditEntryInput {
   workspaceId: string | null;
+  auditScope?: 'workspace' | 'global' | 'organization' | 'platform';
   actorUserId: string | null;
   action: string;
   entityType: string;
@@ -62,8 +63,10 @@ type DbOrTx = Pick<SubVaultDb, 'insert'>;
  * Writes an immutable audit log entry inside an existing transaction (such as `withWorkspaceTx`).
  */
 export async function writeAuditLog(executor: DbOrTx, entry: AuditEntryInput): Promise<void> {
+  const resolvedScope = entry.auditScope ?? (entry.workspaceId ? 'workspace' : 'global');
   await executor.insert(auditLogs).values({
     workspaceId: entry.workspaceId,
+    auditScope: resolvedScope,
     actorUserId: entry.actorUserId,
     action: entry.action,
     entityType: entry.entityType,
@@ -81,9 +84,21 @@ export async function writeAuditLog(executor: DbOrTx, entry: AuditEntryInput): P
  */
 export async function writeGlobalAuditLog(
   db: SubVaultDb,
-  entry: Omit<AuditEntryInput, 'workspaceId'>
+  entry: Omit<AuditEntryInput, 'workspaceId' | 'auditScope'>
 ): Promise<void> {
   await withGlobalAuditTx(db, async (tx) => {
-    await writeAuditLog(tx, { ...entry, workspaceId: null });
+    await writeAuditLog(tx, { ...entry, workspaceId: null, auditScope: 'global' });
+  });
+}
+
+/**
+ * Writes a platform-scoped audit log entry for Super Administrator & system onboarding actions.
+ */
+export async function writePlatformAuditLog(
+  db: SubVaultDb,
+  entry: Omit<AuditEntryInput, 'workspaceId' | 'auditScope'>
+): Promise<void> {
+  await withPlatformAuditTx(db, async (tx) => {
+    await writeAuditLog(tx, { ...entry, workspaceId: null, auditScope: 'platform' });
   });
 }

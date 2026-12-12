@@ -6,7 +6,12 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { loadEnv } from '../config/env.js';
-import { bootstrapTestDatabase, teardownTestDatabase, type TestDbContext } from './setup.js';
+import {
+  bootstrapTestDatabase,
+  enablePublicRegistrationForTest,
+  teardownTestDatabase,
+  type TestDbContext,
+} from './setup.js';
 
 interface SessionJar {
   userId: string;
@@ -88,6 +93,7 @@ describe('Phase 3–7 — Full Domain Modules, Storage, Finance, Migration & RBA
   beforeAll(async () => {
     uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'subvault-uploads-test-'));
     ctx = await bootstrapTestDatabase();
+    await enablePublicRegistrationForTest(ctx);
     const env = loadEnv({
       NODE_ENV: 'production',
       PORT: '4000',

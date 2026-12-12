@@ -227,13 +227,19 @@ export const BILLING_CYCLES: BillingCycle[] = [
 
 export const REMINDER_DAY_OPTIONS = [30, 14, 7, 3, 1] as const;
 
+export type PlatformRole = 'super_admin' | 'user';
+
 export type WorkspaceRole = 'owner' | 'admin' | 'editor' | 'finance' | 'member' | 'viewer';
+
+export type InvitableWorkspaceRole = Exclude<WorkspaceRole, 'owner'>;
 
 export interface AuthUser {
   id: string;
   email: string;
   fullName: string;
   avatarUrl?: string | null;
+  platformRole?: PlatformRole;
+  isActive?: boolean;
   preferredLanguage: LanguageCode;
   preferredTheme: ThemeMode;
   sidebarCollapsed: boolean;
@@ -275,4 +281,82 @@ export interface SmtpSettingsDto {
   hasPassword: boolean;
   updatedAt: string | null;
 }
+
+export interface SystemSetupStatus {
+  installationCompleted: boolean;
+  publicRegistrationEnabled: boolean;
+}
+
+export interface AdminSystemSettingsDto {
+  installationCompleted: boolean;
+  installationCompletedAt: string | null;
+  publicRegistrationEnabled: boolean;
+  smtpConfigured: boolean;
+  publicAppUrlConfigured: boolean;
+  updatedAt: string;
+}
+
+export interface AdminUserWorkspaceMembershipDto {
+  workspaceId: string;
+  workspaceName: string;
+  workspaceType: 'personal' | 'company';
+  role: WorkspaceRole;
+}
+
+export interface AdminUserDto {
+  id: string;
+  email: string;
+  fullName: string;
+  avatarUrl: string | null;
+  platformRole: PlatformRole;
+  isActive: boolean;
+  status: 'active' | 'inactive';
+  emailVerifiedAt: string | null;
+  lastLoginAt: string | null;
+  createdAt: string;
+  workspaces: AdminUserWorkspaceMembershipDto[];
+}
+
+export type InvitationLifecycleStatus = 'pending' | 'accepted' | 'expired' | 'revoked';
+
+export interface AdminInvitationDto {
+  id: string;
+  email: string;
+  platformRole: PlatformRole;
+  workspaceId: string | null;
+  workspaceName: string | null;
+  workspaceRole: WorkspaceRole | null;
+  permissions: string[];
+  status: InvitationLifecycleStatus;
+  invitedByName: string;
+  invitedByEmail: string;
+  expiresAt: string;
+  acceptedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export interface InvitationPreviewDto {
+  email: string;
+  platformRole: PlatformRole;
+  workspaceName: string | null;
+  workspaceRole: WorkspaceRole | null;
+  permissions: string[];
+  expiresAt: string;
+}
+
+export interface AdminWorkspaceOptionDto {
+  id: string;
+  name: string;
+  slug: string;
+  type: 'personal' | 'company';
+}
+
+export interface PaginationMeta {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
 

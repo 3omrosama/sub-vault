@@ -17,11 +17,15 @@ import { ACCESS_COOKIE_NAME } from './csrf.js';
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+export type PlatformRole = 'super_admin' | 'user';
+
 export interface AuthContext {
   userId: string;
   sessionId: string;
   email: string;
   fullName: string;
+  platformRole: PlatformRole;
+  emailVerifiedAt: Date | null;
   lastReauthAt: Date | null;
   activeWorkspaceId: string | null;
 }
@@ -100,6 +104,9 @@ export function createRequireAuth(db: SubVaultDb, env: AppEnv): RequestHandler {
           email: users.email,
           fullName: users.fullName,
           isActive: users.isActive,
+          suspendedAt: users.suspendedAt,
+          platformRole: users.platformRole,
+          emailVerifiedAt: users.emailVerifiedAt,
           lastReauthAt: sessions.lastReauthAt,
           activeWorkspaceId: sessions.activeWorkspaceId,
         })
@@ -116,16 +123,21 @@ export function createRequireAuth(db: SubVaultDb, env: AppEnv): RequestHandler {
         .limit(1);
 
       const record = rows[0];
-      if (!record || !record.isActive) {
+      if (!record || !record.isActive || record.suspendedAt !== null) {
         next(unauthorized('Session has expired or been revoked.'));
         return;
       }
+
+      const normalizedPlatformRole: PlatformRole =
+        record.platformRole === 'super_admin' ? 'super_admin' : 'user';
 
       req.auth = {
         userId: record.userId,
         sessionId: record.sessionId,
         email: record.email,
         fullName: record.fullName,
+        platformRole: normalizedPlatformRole,
+        emailVerifiedAt: record.emailVerifiedAt,
         lastReauthAt: record.lastReauthAt,
         activeWorkspaceId: record.activeWorkspaceId,
       };
@@ -240,6 +252,27 @@ export function createRequireRecentReauth(env: AppEnv): RequestHandler {
           message: 'Recent password confirmation is required for this sensitive operation.',
         })
       );
+      return;
+    }
+
+    next();
+  };
+}
+
+/**
+ * Authoritative server-side Super Administrator guard.
+ * Fails closed unless the authenticated user is an active, non-suspended,
+ * email-verified Super Administrator as verified from PostgreSQL.
+ */
+export function createRequireSuperAdmin(): RequestHandler {
+  return (req: Request, _res: Response, next: NextFunction): void => {
+    if (!req.auth) {
+      next(unauthorized('Authentication required.'));
+      return;
+    }
+
+    if (req.auth.platformRole !== 'super_admin' || req.auth.emailVerifiedAt === null) {
+      next(forbidden('Super Administrator privileges are required for this action.'));
       return;
     }
 

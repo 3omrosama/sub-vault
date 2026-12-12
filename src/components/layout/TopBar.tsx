@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bell,
   Building2,
   Check,
   CreditCard,
@@ -19,6 +18,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useSubVault } from '../../context/SubVaultContext';
 import { CurrencyCode, SUPPORTED_CURRENCIES } from '../../types/subvault';
 import { formatCurrency, getEffectiveCycleTotal } from '../../utils/calculations';
+import { NotificationPopover } from './NotificationPopover';
 
 interface TopBarProps {
   onOpenMobileMenu: () => void;
@@ -38,7 +38,6 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenMobileMenu }) => {
     signOut,
     activeModule,
     setActiveModule,
-    unreadNotificationsCount,
     openAddSubscription,
     setInspectedSubscriptionId,
     navigateToSubscriptionsWithFilter,
@@ -218,20 +217,7 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenMobileMenu }) => {
             <Search className="h-4.5 w-4.5" />
           </button>
 
-          <button
-            type="button"
-            onClick={() => setActiveModule('notifications')}
-            className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#141418] text-zinc-600 dark:text-zinc-300 hover:border-[#8B5CF6]/60 hover:text-zinc-900 dark:hover:text-white transition-colors shrink-0"
-            aria-label={t.nav.notifications}
-            title={t.nav.notifications}
-          >
-            <Bell className="h-4.5 w-4.5" />
-            {unreadNotificationsCount > 0 && (
-              <span className="absolute -top-1 -end-1 flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-[#8B5CF6] px-1 text-[10px] font-mono font-semibold text-white tabular-nums ring-2 ring-[#F5F5F7] dark:ring-black">
-                {unreadNotificationsCount}
-              </span>
-            )}
-          </button>
+          <NotificationPopover />
 
           <button
             type="button"

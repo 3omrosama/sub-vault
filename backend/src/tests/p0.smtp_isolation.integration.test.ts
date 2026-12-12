@@ -12,7 +12,12 @@ import {
   resolveSystemSmtpConfig,
 } from '../modules/notifications/smtp.service.js';
 import { decryptSecretPayload } from '../shared/vaultCrypto.js';
-import { bootstrapTestDatabase, teardownTestDatabase, type TestDbContext } from './setup.js';
+import {
+  bootstrapTestDatabase,
+  enablePublicRegistrationForTest,
+  teardownTestDatabase,
+  type TestDbContext,
+} from './setup.js';
 
 interface SessionJar {
   userId: string;
@@ -310,6 +315,7 @@ describe('P0 Security Fix 1 — Cross-Tenant SMTP Isolation (CRIT-01)', () => {
     systemSmtpServer = await startLocalMockSmtpServer();
     failingSmtpServer = await startLocalMockSmtpServer({ failAuthEcho: true });
     ctx = await bootstrapTestDatabase();
+    await enablePublicRegistrationForTest(ctx);
 
     tempSecretDir = fs.mkdtempSync(path.join(os.tmpdir(), 'subvault-sys-smtp-'));
     systemSmtpUserFile = path.join(tempSecretDir, 'system_smtp_user');

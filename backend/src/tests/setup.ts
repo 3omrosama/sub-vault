@@ -97,3 +97,18 @@ export async function teardownTestDatabase(ctx: TestDbContext): Promise<void> {
   await ctx.appRuntime.pool.end();
   await ctx.adminRuntime.pool.end();
 }
+
+/**
+ * Test-only helper for legacy Phase 2–4 integration suites that exercise
+ * self-registration directly against a freshly migrated database.
+ * Production defaults remain installation_completed=false and public_registration_enabled=false.
+ */
+export async function enablePublicRegistrationForTest(ctx: TestDbContext): Promise<void> {
+  await ctx.adminRuntime.pool.query(
+    `UPDATE public.system_settings
+     SET installation_completed = true,
+         installation_completed_at = COALESCE(installation_completed_at, now()),
+         public_registration_enabled = true
+     WHERE id = 1`
+  );
+}

@@ -15,9 +15,11 @@ import {
   ShieldCheck,
   Upload,
   User,
+  Users,
   Wifi,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/common/ConfirmDialog';
+import { UsersManagementSection } from '../components/settings/UsersManagementSection';
 import { useSubVault } from '../context/SubVaultContext';
 import {
   CurrencyCode,
@@ -44,6 +46,8 @@ export const SettingsPage: React.FC = () => {
   } = useSubVault();
 
   const settings = db.settings;
+  const isSuperAdmin = authUser?.platformRole === 'super_admin';
+  const [settingsTab, setSettingsTab] = useState<'general' | 'users'>('general');
   const [confirmReset, setConfirmReset] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
   const [rateDrafts, setRateDrafts] = useState<Partial<Record<CurrencyCode, string>>>({});
@@ -311,12 +315,33 @@ export const SettingsPage: React.FC = () => {
         <div className="inline-flex flex-wrap rounded-xl bg-zinc-100 dark:bg-[#141418] border border-zinc-200 dark:border-white/[0.08] p-1">
           <button
             type="button"
-            onClick={() => setActiveModule('settings')}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#7C3AED] px-3.5 py-1.5 text-xs font-medium text-white whitespace-nowrap transition-colors"
+            onClick={() => {
+              setActiveModule('settings');
+              setSettingsTab('general');
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+              settingsTab === 'general'
+                ? 'bg-[#7C3AED] text-white'
+                : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+            }`}
           >
             <Settings className="h-3.5 w-3.5" />
             <span>{t.nav.settings}</span>
           </button>
+          {isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => setSettingsTab('users')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                settingsTab === 'users'
+                  ? 'bg-[#7C3AED] text-white'
+                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              <span>{settings.language === 'ar' ? 'المستخدمون والصلاحيات' : 'Users & Access'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setActiveModule('profile')}
@@ -357,6 +382,10 @@ export const SettingsPage: React.FC = () => {
         )}
       </div>
 
+      {isSuperAdmin && settingsTab === 'users' ? (
+        <UsersManagementSection />
+      ) : (
+        <>
       {/* Section 1: Workspace & Preferences */}
       <section className="rounded-2xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#141418] p-6 space-y-5">
         <h3 className="text-base font-semibold text-zinc-900 dark:text-white">
@@ -865,6 +894,8 @@ export const SettingsPage: React.FC = () => {
           }
         }}
       />
+        </>
+      )}
     </div>
   );
 };

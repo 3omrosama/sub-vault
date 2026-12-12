@@ -1,18 +1,28 @@
 import {
+  AdminInvitationDto,
+  AdminSystemSettingsDto,
+  AdminUserDto,
+  AdminWorkspaceOptionDto,
   AppSettings,
   AuthUser,
   Category,
   CurrencyCode,
+  InvitableWorkspaceRole,
+  InvitationLifecycleStatus,
+  InvitationPreviewDto,
   InvoiceAttachment,
   LegacyImportSummary,
+  PaginationMeta,
   PaymentMethod,
   PaymentRecord,
+  PlatformRole,
   Provider,
   RenewalEvent,
   SmtpEncryptionMode,
   SmtpSettingsDto,
   Subscription,
   SubVaultDatabase,
+  SystemSetupStatus,
   WorkspaceSummary,
 } from '../types/subvault';
 import { apiDownloadBlob, apiRequest } from './apiClient';
@@ -120,6 +130,70 @@ export const legacyLocalStorageHelper = {
 };
 
 export interface ISubVaultRepository {
+  getSetupStatus(): Promise<SystemSetupStatus>;
+  completeInstallation(input: {
+    email: string;
+    password: string;
+    fullName: string;
+    workspaceName?: string;
+    defaultCurrency?: CurrencyCode;
+    preferredLanguage?: 'en' | 'ar';
+    preferredTheme?: 'dark' | 'light';
+  }): Promise<AuthSessionPayload>;
+  getInvitationPreview(token: string): Promise<InvitationPreviewDto>;
+  acceptOnboardingInvitation(
+    token: string,
+    input: {
+      fullName: string;
+      password: string;
+      preferredLanguage?: 'en' | 'ar';
+      preferredTheme?: 'dark' | 'light';
+    }
+  ): Promise<AuthSessionPayload>;
+
+  getAdminSystemSettings(): Promise<AdminSystemSettingsDto>;
+  updateAdminSystemSettings(input: {
+    publicRegistrationEnabled: boolean;
+  }): Promise<AdminSystemSettingsDto>;
+  listAdminWorkspaces(): Promise<AdminWorkspaceOptionDto[]>;
+  listAdminUsers(params: {
+    q?: string;
+    role?: 'all' | PlatformRole;
+    status?: 'all' | 'active' | 'inactive';
+    page?: number;
+    pageSize?: number;
+  }): Promise<{ items: AdminUserDto[]; pagination: PaginationMeta }>;
+  updateAdminUser(
+    userId: string,
+    input: {
+      fullName?: string;
+      isActive?: boolean;
+      platformRole?: PlatformRole;
+      reason?: string;
+    }
+  ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }>;
+  listAdminInvitations(params: {
+    q?: string;
+    status?: 'all' | InvitationLifecycleStatus;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{ items: AdminInvitationDto[]; pagination: PaginationMeta }>;
+  createAdminInvitation(input: {
+    email: string;
+    platformRole: PlatformRole;
+    workspaceId?: string | null;
+    workspaceRole?: InvitableWorkspaceRole | null;
+    expiresInDays?: number;
+  }): Promise<{
+    invitation: AdminInvitationDto;
+    inviteUrl: string;
+    emailDispatched: boolean;
+    emailNotice: string | null;
+  }>;
+  revokeAdminInvitation(
+    invitationId: string
+  ): Promise<{ id: string; status: 'revoked'; revokedAt: string }>;
+
   getMe(): Promise<AuthSessionPayload>;
   login(email: string, password: string): Promise<AuthSessionPayload>;
   register(input: {
@@ -858,6 +932,162 @@ class RestApiSubVaultRepository implements ISubVaultRepository {
       skipRefresh: true,
     });
     return res.data;
+  }
+
+  async getSetupStatus(): Promise<SystemSetupStatus> {
+    return apiRequest<SystemSetupStatus>('/api/v1/setup/status', {
+      skipRefresh: true,
+    });
+  }
+
+  async completeInstallation(input: {
+    email: string;
+    password: string;
+    fullName: string;
+    workspaceName?: string;
+    defaultCurrency?: CurrencyCode;
+    preferredLanguage?: 'en' | 'ar';
+    preferredTheme?: 'dark' | 'light';
+  }): Promise<AuthSessionPayload> {
+    return apiRequest<AuthSessionPayload>('/api/v1/setup/complete', {
+      method: 'POST',
+      body: input,
+      skipRefresh: true,
+    });
+  }
+
+  async getInvitationPreview(token: string): Promise<InvitationPreviewDto> {
+    return apiRequest<InvitationPreviewDto>(
+      `/api/v1/onboarding/invitations/${encodeURIComponent(token)}`,
+      {
+        skipRefresh: true,
+      }
+    );
+  }
+
+  async acceptOnboardingInvitation(
+    token: string,
+    input: {
+      fullName: string;
+      password: string;
+      preferredLanguage?: 'en' | 'ar';
+      preferredTheme?: 'dark' | 'light';
+    }
+  ): Promise<AuthSessionPayload> {
+    return apiRequest<AuthSessionPayload>(
+      `/api/v1/onboarding/invitations/${encodeURIComponent(token)}/accept`,
+      {
+        method: 'POST',
+        body: input,
+        skipRefresh: true,
+      }
+    );
+  }
+
+  async getAdminSystemSettings(): Promise<AdminSystemSettingsDto> {
+    return apiRequest<AdminSystemSettingsDto>('/api/v1/admin/settings');
+  }
+
+  async updateAdminSystemSettings(input: {
+    publicRegistrationEnabled: boolean;
+  }): Promise<AdminSystemSettingsDto> {
+    return apiRequest<AdminSystemSettingsDto>('/api/v1/admin/settings', {
+      method: 'PATCH',
+      body: input,
+    });
+  }
+
+  async listAdminWorkspaces(): Promise<AdminWorkspaceOptionDto[]> {
+    const res = await apiRequest<{ items: AdminWorkspaceOptionDto[] }>('/api/v1/admin/workspaces');
+    return res.items;
+  }
+
+  async listAdminUsers(params: {
+    q?: string;
+    role?: 'all' | PlatformRole;
+    status?: 'all' | 'active' | 'inactive';
+    page?: number;
+    pageSize?: number;
+  }): Promise<{ items: AdminUserDto[]; pagination: PaginationMeta }> {
+    const qs = new URLSearchParams();
+    if (params.q?.trim()) qs.set('q', params.q.trim());
+    if (params.role && params.role !== 'all') qs.set('role', params.role);
+    if (params.status && params.status !== 'all') qs.set('status', params.status);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+    const queryStr = qs.toString();
+    return apiRequest<{ items: AdminUserDto[]; pagination: PaginationMeta }>(
+      `/api/v1/admin/users${queryStr ? `?${queryStr}` : ''}`
+    );
+  }
+
+  async updateAdminUser(
+    userId: string,
+    input: {
+      fullName?: string;
+      isActive?: boolean;
+      platformRole?: PlatformRole;
+      reason?: string;
+    }
+  ): Promise<{ user: AdminUserDto; revokedSessionsCount: number }> {
+    return apiRequest<{ user: AdminUserDto; revokedSessionsCount: number }>(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}`,
+      {
+        method: 'PATCH',
+        body: input,
+      }
+    );
+  }
+
+  async listAdminInvitations(params: {
+    q?: string;
+    status?: 'all' | InvitationLifecycleStatus;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{ items: AdminInvitationDto[]; pagination: PaginationMeta }> {
+    const qs = new URLSearchParams();
+    if (params.q?.trim()) qs.set('q', params.q.trim());
+    if (params.status && params.status !== 'all') qs.set('status', params.status);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+    const queryStr = qs.toString();
+    return apiRequest<{ items: AdminInvitationDto[]; pagination: PaginationMeta }>(
+      `/api/v1/admin/invitations${queryStr ? `?${queryStr}` : ''}`
+    );
+  }
+
+  async createAdminInvitation(input: {
+    email: string;
+    platformRole: PlatformRole;
+    workspaceId?: string | null;
+    workspaceRole?: InvitableWorkspaceRole | null;
+    expiresInDays?: number;
+  }): Promise<{
+    invitation: AdminInvitationDto;
+    inviteUrl: string;
+    emailDispatched: boolean;
+    emailNotice: string | null;
+  }> {
+    return apiRequest<{
+      invitation: AdminInvitationDto;
+      inviteUrl: string;
+      emailDispatched: boolean;
+      emailNotice: string | null;
+    }>('/api/v1/admin/invitations', {
+      method: 'POST',
+      body: input,
+    });
+  }
+
+  async revokeAdminInvitation(
+    invitationId: string
+  ): Promise<{ id: string; status: 'revoked'; revokedAt: string }> {
+    return apiRequest<{ id: string; status: 'revoked'; revokedAt: string }>(
+      `/api/v1/admin/invitations/${encodeURIComponent(invitationId)}/revoke`,
+      {
+        method: 'POST',
+      }
+    );
   }
 }
 
