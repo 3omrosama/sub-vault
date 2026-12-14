@@ -1449,4 +1449,93 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
       'http://192.168.2.251:1721'
     );
   });
+
+  it('rejects COOKIE_SECURE=false in production and staging when PUBLIC_APP_URL uses https:// even when CORS_ORIGIN is empty, and accepts COOKIE_SECURE=true', () => {
+    // 1. Production with https:// PUBLIC_APP_URL, empty CORS_ORIGIN, COOKIE_SECURE=false -> REJECTED
+    expect(() =>
+      createUnitEnv({
+        NODE_ENV: 'production',
+        CORS_ORIGIN: '',
+        PUBLIC_APP_URL: 'https://vault.example.com',
+        COOKIE_SECURE: 'false',
+      })
+    ).toThrow(/COOKIE_SECURE must be true/);
+
+    // 2. Staging with https:// PUBLIC_APP_URL, empty CORS_ORIGIN, COOKIE_SECURE=false -> REJECTED
+    expect(() =>
+      createUnitEnv({
+        NODE_ENV: 'staging',
+        CORS_ORIGIN: '',
+        PUBLIC_APP_URL: 'https://staging.vault.example.com',
+        COOKIE_SECURE: 'false',
+      })
+    ).toThrow(/COOKIE_SECURE must be true/);
+
+    // 3. Production with https:// PUBLIC_APP_URL and HTTP-only CORS_ORIGIN, COOKIE_SECURE=false -> REJECTED
+    expect(() =>
+      createUnitEnv({
+        NODE_ENV: 'production',
+        CORS_ORIGIN: 'http://192.168.2.251:1721',
+        PUBLIC_APP_URL: 'https://vault.example.com',
+        COOKIE_SECURE: 'false',
+      })
+    ).toThrow(/COOKIE_SECURE must be true/);
+
+    // 4. Production & Staging with https:// PUBLIC_APP_URL, empty CORS_ORIGIN, COOKIE_SECURE=true -> ACCEPTED
+    const prodSecure = createUnitEnv({
+      NODE_ENV: 'production',
+      CORS_ORIGIN: '',
+      PUBLIC_APP_URL: 'https://vault.example.com',
+      COOKIE_SECURE: 'true',
+    });
+    expect(prodSecure.COOKIE_SECURE).toBe(true);
+    expect(prodSecure.CORS_ORIGIN).toBe('');
+
+    const stagingSecure = createUnitEnv({
+      NODE_ENV: 'staging',
+      CORS_ORIGIN: '',
+      PUBLIC_APP_URL: 'https://staging.vault.example.com',
+      COOKIE_SECURE: 'true',
+    });
+    expect(stagingSecure.COOKIE_SECURE).toBe(true);
+
+    // 5. Production with https:// PUBLIC_APP_URL and omitted COOKIE_SECURE defaults to COOKIE_SECURE=true
+    const prodDefaultSecure = createUnitEnv({
+      NODE_ENV: 'production',
+      CORS_ORIGIN: '',
+      PUBLIC_APP_URL: 'https://vault.example.com',
+      COOKIE_SECURE: undefined,
+    });
+    expect(prodDefaultSecure.COOKIE_SECURE).toBe(true);
+
+    // 6. Production LAN HTTP deployment (http:// PUBLIC_APP_URL, empty CORS_ORIGIN, COOKIE_SECURE=false) remains valid
+    const prodLanHttp = createUnitEnv({
+      NODE_ENV: 'production',
+      CORS_ORIGIN: '',
+      PUBLIC_APP_URL: 'http://192.168.2.251:1721',
+      COOKIE_SECURE: 'false',
+    });
+    expect(prodLanHttp.COOKIE_SECURE).toBe(false);
+  });
+
+  it('enforces EDGE_NET_SUBNET / TRUSTED_PROXY_CIDRS consistency in development profile when DEV_NET_SUBNET changes', () => {
+    expect(() =>
+      createUnitEnv({
+        NODE_ENV: 'development',
+        TRUST_PROXY_HOPS: '1',
+        EDGE_NET_SUBNET: '10.99.0.0/24',
+        TRUSTED_PROXY_CIDRS: 'loopback,172.29.0.0/24',
+      })
+    ).toThrow(/EDGE_NET_SUBNET \(10\.99\.0\.0\/24\) is not covered by TRUSTED_PROXY_CIDRS/);
+
+    const validDev = createUnitEnv({
+      NODE_ENV: 'development',
+      TRUST_PROXY_HOPS: '1',
+      EDGE_NET_SUBNET: '10.99.0.0/24',
+      TRUSTED_PROXY_CIDRS: 'loopback,10.99.0.0/24',
+    });
+    expect(validDev.EDGE_NET_SUBNET).toBe('10.99.0.0/24');
+    expect(validDev.TRUSTED_PROXY_CIDRS).toBe('loopback,10.99.0.0/24');
+  });
 });
+

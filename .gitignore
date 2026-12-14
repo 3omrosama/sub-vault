@@ -7,5 +7,6 @@ coverage/
 .env*
 !.env.example
 !.env.docker.example
+!.env.dev.example
 secrets/
 backups/

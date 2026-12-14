@@ -256,6 +256,7 @@ const envSchema = z
       .map((o) => o.trim().toLowerCase())
       .filter(Boolean);
     const hasHttpsOrigin = origins.some((o) => o.startsWith('https://'));
+    const hasHttpsPublicUrl = Boolean(data.PUBLIC_APP_URL?.toLowerCase().startsWith('https://'));
 
     if ((data.NODE_ENV === 'production' || data.NODE_ENV === 'staging') && !data.PUBLIC_APP_URL) {
       ctx.addIssue({
@@ -265,11 +266,16 @@ const envSchema = z
       });
     }
 
-    if ((data.NODE_ENV === 'production' || data.NODE_ENV === 'staging') && hasHttpsOrigin && !data.COOKIE_SECURE) {
+    if (
+      (data.NODE_ENV === 'production' || data.NODE_ENV === 'staging') &&
+      (hasHttpsPublicUrl || hasHttpsOrigin) &&
+      !data.COOKIE_SECURE
+    ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['COOKIE_SECURE'],
-        message: 'COOKIE_SECURE must be true in staging and production environments when HTTPS origins are configured.',
+        message:
+          'COOKIE_SECURE must be true in staging and production environments when PUBLIC_APP_URL or CORS_ORIGIN uses HTTPS.',
       });
     }
 

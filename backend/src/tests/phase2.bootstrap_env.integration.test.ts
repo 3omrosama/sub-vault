@@ -222,7 +222,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
       })
     ).toThrow(/does not exist/);
 
-    // Insecure COOKIE_SECURE=false in production fails loudly
+    // Insecure COOKIE_SECURE=false in production fails loudly (both with HTTPS CORS_ORIGIN and with empty CORS_ORIGIN + HTTPS PUBLIC_APP_URL)
     expect(() =>
       loadEnv({
         NODE_ENV: 'production',
@@ -235,6 +235,45 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
         COOKIE_SECURE: 'false',
       })
     ).toThrow(/COOKIE_SECURE must be true/);
+
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        CORS_ORIGIN: '',
+        PUBLIC_APP_URL: 'https://subvault.example.com',
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+        JWT_SECRET_FILE: jwtFile,
+        COOKIE_SECRET_FILE: cookieFile,
+        VAULT_KEK_FILE: vaultKekFile,
+        COOKIE_SECURE: 'false',
+      })
+    ).toThrow(/COOKIE_SECURE must be true/);
+
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'staging',
+        CORS_ORIGIN: '',
+        PUBLIC_APP_URL: 'https://staging.subvault.example.com',
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+        JWT_SECRET_FILE: jwtFile,
+        COOKIE_SECRET_FILE: cookieFile,
+        VAULT_KEK_FILE: vaultKekFile,
+        COOKIE_SECURE: 'false',
+      })
+    ).toThrow(/COOKIE_SECURE must be true/);
+
+    const dynamicHttpsProd = loadEnv({
+      NODE_ENV: 'production',
+      CORS_ORIGIN: '',
+      PUBLIC_APP_URL: 'https://subvault.example.com',
+      DATABASE_URL: 'postgresql://u:p@postgres:5432/subvault',
+      JWT_SECRET_FILE: jwtFile,
+      COOKIE_SECRET_FILE: cookieFile,
+      VAULT_KEK_FILE: vaultKekFile,
+      COOKIE_SECURE: 'true',
+    });
+    expect(dynamicHttpsProd.COOKIE_SECURE).toBe(true);
+    expect(dynamicHttpsProd.CORS_ORIGIN).toBe('');
   });
 
   it(
@@ -357,15 +396,20 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     expect(prod.volumes.subvault_pg_data).toBeDefined();
     expect(prod.volumes.subvault_minio_data).toBeDefined();
 
-    // Verify scripts/install.sh idempotently provisions vault_kek
+    // Verify scripts/install.sh idempotently provisions vault_kek and prints PUBLIC_APP_URL (not CORS_ORIGIN)
     const installScriptRaw = fs.readFileSync(path.join(repoRoot, 'scripts', 'install.sh'), 'utf8');
     expect(installScriptRaw).toContain('generate_secret "${SECRETS_DIR}/vault_kek" 32');
     expect(installScriptRaw).toContain('"${SECRETS_DIR}/vault_kek"');
+    expect(installScriptRaw).toContain("grep '^PUBLIC_APP_URL=' .env");
+    expect(installScriptRaw).not.toContain("grep '^CORS_ORIGIN=' .env");
 
     // Development profile assertions (loopback-only debug ports, auto-migrations, 1721:80 web)
     expect(devRaw).not.toContain('1720');
     expect(dev.services.postgres.ports[0]).toMatch(/^127\.0\.0\.1:/);
     expect(dev.services['subvault-api'].ports[0]).toMatch(/^127\.0\.0\.1:/);
+    expect(dev.services['subvault-api'].environment.EDGE_NET_SUBNET).toBe(
+      '${DEV_NET_SUBNET:-172.29.0.0/24}'
+    );
     expect(dev.services['subvault-api'].environment.CORS_ORIGIN).toBe(
       '${CORS_ORIGIN-http://localhost:3000,http://localhost:1721}'
     );
@@ -375,11 +419,15 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     expect(dev.services['subvault-api'].environment.PUBLIC_APP_URL).toBe(
       '${PUBLIC_APP_URL:-http://localhost:3000}'
     );
+    expect(dev.services['subvault-api'].environment.VAULT_KEK).toMatch(/^\$\{VAULT_KEK:\?/);
     expect(dev.services['subvault-worker'].environment.CORS_ORIGIN).toBe(
       '${CORS_ORIGIN-http://localhost:3000,http://localhost:1721}'
     );
     expect(dev.services['subvault-worker'].environment.PUBLIC_APP_URL).toBe(
       '${PUBLIC_APP_URL:-http://localhost:3000}'
+    );
+    expect(dev.services['subvault-worker'].environment.VAULT_KEK).toBe(
+      dev.services['subvault-api'].environment.VAULT_KEK
     );
     expect(dev.services['subvault-web'].ports).toEqual(['1721:80']);
     expect(dev.services['subvault-api'].depends_on['subvault-migrate'].condition).toBe(
@@ -387,5 +435,42 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     );
     expect(dev.volumes.subvault_dev_pg_data).toBeDefined();
     expect(dev.volumes.subvault_dev_minio_data).toBeDefined();
+
+    // Verify .env.dev.example documents all required/optional dev Compose variables with no hardcoded secrets
+    const devEnvExampleRaw = fs.readFileSync(path.join(repoRoot, '.env.dev.example'), 'utf8');
+    const requiredDevKeys = [
+      'DB_NAME',
+      'DB_ADMIN_USER',
+      'DB_ADMIN_PASSWORD',
+      'DB_APP_USER',
+      'DB_APP_PASSWORD',
+      'MINIO_ROOT_USER',
+      'MINIO_ROOT_PASSWORD',
+      'MINIO_BUCKET',
+      'JWT_SECRET',
+      'COOKIE_SECRET',
+      'VAULT_KEK',
+      'DEV_NET_SUBNET',
+      'TRUSTED_PROXY_CIDRS',
+      'CORS_ORIGIN',
+      'PUBLIC_APP_URL',
+      'DEV_PG_PORT',
+      'DEV_API_PORT',
+      'WORKER_INTERVAL_MS',
+    ];
+    for (const key of requiredDevKeys) {
+      expect(devEnvExampleRaw).toMatch(new RegExp(`^${key}=`, 'm'));
+    }
+    const secretKeysInDevExample = [
+      'DB_ADMIN_PASSWORD',
+      'DB_APP_PASSWORD',
+      'MINIO_ROOT_PASSWORD',
+      'JWT_SECRET',
+      'COOKIE_SECRET',
+      'VAULT_KEK',
+    ];
+    for (const secretKey of secretKeysInDevExample) {
+      expect(devEnvExampleRaw).toMatch(new RegExp(`^${secretKey}=$`, 'm'));
+    }
   });
 });

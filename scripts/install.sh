@@ -67,6 +67,7 @@ echo "[SubVault] Building and starting SubVault stack..."
 docker compose --env-file .env up -d --build
 
 echo "[SubVault] Deployment complete."
-echo "  Frontend URL : $(grep '^CORS_ORIGIN=' .env | cut -d= -f2- || echo 'http://192.168.2.251:1721')"
+FRONTEND_URL="$(grep '^PUBLIC_APP_URL=' .env | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+echo "  Frontend URL : ${FRONTEND_URL:-http://192.168.2.251:1721}"
 echo "  Vault KEK    : ${SECRETS_DIR}/vault_kek (CRITICAL: back this up offline! Required to decrypt stored SMTP & vault secrets)"
 echo "  Backup Key   : ${SECRETS_DIR}/backup_encryption_key (back this up offline outside the server!)"
