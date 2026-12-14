@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { AppEnv } from '../../config/env.js';
 import type { SubVaultDb } from '../../db/index.js';
 import { createRequireAuth } from '../../middleware/auth.js';
+import { isNativeClientRequest } from '../../middleware/bearerToken.js';
 import { REFRESH_COOKIE_NAME } from '../../middleware/csrf.js';
 import {
    createAuthRateLimiter,
@@ -47,6 +48,10 @@ const registerSchema = z.object({
 const loginSchema = z.object({
   email: z.string().email().max(255),
   password: z.string().min(1).max(128),
+});
+
+const refreshBodySchema = z.object({
+  refreshToken: z.string().min(8).max(4096).optional(),
 });
 
 const reauthSchema = z.object({
@@ -131,14 +136,31 @@ export function createAuthRouter(
     try {
       const body = loginSchema.parse(req.body);
       const result = await loginUser(db, env, body, extractRequestMeta(req));
-      setAuthCookies(res, env, result.tokens);
-      res.status(200).json({
-        data: {
-          user: result.user,
-          workspaces: result.workspaces,
-          activeWorkspaceId: result.activeWorkspaceId,
-        },
-      });
+      const native = isNativeClientRequest(req);
+      if (native) {
+        res.status(200).json({
+          data: {
+            user: result.user,
+            workspaces: result.workspaces,
+            activeWorkspaceId: result.activeWorkspaceId,
+            tokens: {
+              accessToken: result.tokens.accessToken,
+              tokenType: 'Bearer',
+              expiresIn: env.ACCESS_TOKEN_TTL_SECONDS,
+              refreshToken: result.tokens.refreshToken,
+            },
+          },
+        });
+      } else {
+        setAuthCookies(res, env, result.tokens);
+        res.status(200).json({
+          data: {
+            user: result.user,
+            workspaces: result.workspaces,
+            activeWorkspaceId: result.activeWorkspaceId,
+          },
+        });
+      }
     } catch (err) {
       next(err);
     }
@@ -173,15 +195,38 @@ export function createAuthRouter(
   router.post('/refresh', async (req, res, next) => {
     try {
       const cookies = (req.cookies || {}) as Record<string, string | undefined>;
-      const rawRefresh = cookies[REFRESH_COOKIE_NAME];
+      const cookieRefresh = cookies[REFRESH_COOKIE_NAME];
+      const fromCookie = Boolean(cookieRefresh);
+      let rawRefresh = cookieRefresh;
+
+      if (!rawRefresh) {
+        const parsedBody = refreshBodySchema.parse(req.body ?? {});
+        rawRefresh = parsedBody.refreshToken;
+      }
+
       if (!rawRefresh) {
         clearAuthCookies(res, env);
         throw unauthorized('Refresh token cookie is required.');
       }
 
       const rotated = await rotateRefreshSession(db, env, rawRefresh, extractRequestMeta(req));
-      setAuthCookies(res, env, rotated.tokens);
-      res.status(200).json({ data: { refreshed: true, sessionId: rotated.sessionId } });
+      if (fromCookie) {
+        setAuthCookies(res, env, rotated.tokens);
+        res.status(200).json({ data: { refreshed: true, sessionId: rotated.sessionId } });
+      } else {
+        res.status(200).json({
+          data: {
+            refreshed: true,
+            sessionId: rotated.sessionId,
+            tokens: {
+              accessToken: rotated.tokens.accessToken,
+              tokenType: 'Bearer',
+              expiresIn: env.ACCESS_TOKEN_TTL_SECONDS,
+              refreshToken: rotated.tokens.refreshToken,
+            },
+          },
+        });
+      }
     } catch (err) {
       clearAuthCookies(res, env);
       next(err);

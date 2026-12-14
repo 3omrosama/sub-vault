@@ -12,6 +12,7 @@ import {
   type WorkspaceRole,
 } from '../rbac/permissions.js';
 import { AppError, forbidden, notFound, unauthorized } from '../shared/errors.js';
+import { extractBearerToken } from './bearerToken.js';
 import { ACCESS_COOKIE_NAME } from './csrf.js';
 
 const UUID_REGEX =
@@ -84,7 +85,7 @@ export function createRequireAuth(db: SubVaultDb, env: AppEnv): RequestHandler {
   return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
     try {
       const cookies = (req.cookies || {}) as Record<string, string | undefined>;
-      const accessToken = cookies[ACCESS_COOKIE_NAME];
+      const accessToken = cookies[ACCESS_COOKIE_NAME] || extractBearerToken(req);
       if (!accessToken) {
         next(unauthorized('Authentication required.'));
         return;

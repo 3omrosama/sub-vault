@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { AppError } from '../shared/errors.js';
+import { extractBearerToken } from './bearerToken.js';
 import {
   buildAllowedOriginSet,
   createTrustProxyFn,
@@ -65,6 +66,14 @@ export function createCsrfMiddleware(
       return;
     }
 
+    const cookies = (req.cookies || {}) as Record<string, string | undefined>;
+    const hasAuthCookie = Boolean(cookies[ACCESS_COOKIE_NAME] || cookies[REFRESH_COOKIE_NAME]);
+    const hasBearer = extractBearerToken(req) !== null;
+    if (!hasAuthCookie && hasBearer) {
+      next();
+      return;
+    }
+
     const originHeader = req.headers.origin;
     const refererHeader = req.headers.referer;
 
@@ -107,9 +116,6 @@ export function createCsrfMiddleware(
         return;
       }
     }
-
-    const cookies = (req.cookies || {}) as Record<string, string | undefined>;
-    const hasAuthCookie = Boolean(cookies[ACCESS_COOKIE_NAME] || cookies[REFRESH_COOKIE_NAME]);
 
     if (hasAuthCookie) {
       const csrfCookie = cookies[CSRF_COOKIE_NAME];
