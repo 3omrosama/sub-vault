@@ -17,18 +17,29 @@ if [ ! -f "$CONF_FILE" ]; then
   exit 1
 fi
 
+CONF_DIR="$(dirname "$CONF_FILE")"
+CONF_BASE="$(basename "$CONF_FILE")"
+ORIG_MODE="$(stat -c '%a' "$CONF_FILE" 2>/dev/null || stat -f '%Lp' "$CONF_FILE" 2>/dev/null || printf '644')"
+ORIG_OWNER="$(stat -c '%u:%g' "$CONF_FILE" 2>/dev/null || stat -f '%u:%g' "$CONF_FILE" 2>/dev/null || printf '')"
+
+TMP_DIR=""
+STAGED_TARGET=""
+cleanup() {
+  if [ -n "$STAGED_TARGET" ] && [ -e "$STAGED_TARGET" ]; then
+    rm -f "$STAGED_TARGET"
+  fi
+  if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT
+
 TMP_DIR="$(mktemp -d)"
 SNIPPET_FILE="$TMP_DIR/geo_snippet.conf"
-TMP_CONF="$TMP_DIR/$(basename "$CONF_FILE")"
+TMP_CONF="$TMP_DIR/$CONF_BASE"
 TMP_CONF_D="$TMP_DIR/conf.d"
 TMP_MAIN_CONF="$TMP_DIR/nginx.conf"
-BACKUP_CONF="$TMP_DIR/default.conf.bak"
 mkdir -p "$TMP_CONF_D"
-
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-# Preserve an exact copy of original configuration before attempting any changes
-cp -p "$CONF_FILE" "$BACKUP_CONF"
 
 # Strict POSIX awk validation for IPv4/IPv6 CIDR entries (rejects malformed IPs, out-of-range prefixes, and /0)
 VALIDATED_LINES="$(
@@ -170,9 +181,7 @@ awk -v snippet="$SNIPPET_FILE" '
   }
 ' "$CONF_FILE" > "$TMP_CONF"
 
-# Stage all conf.d files into $TMP_CONF_D with candidate $TMP_CONF replacing $(basename "$CONF_FILE")
-CONF_DIR="$(dirname "$CONF_FILE")"
-CONF_BASE="$(basename "$CONF_FILE")"
+# Stage all conf.d files into $TMP_CONF_D with candidate $TMP_CONF replacing $CONF_BASE
 for existing in "$CONF_DIR"/*.conf; do
   [ -e "$existing" ] || continue
   [ "$(basename "$existing")" = "$CONF_BASE" ] && continue
@@ -215,9 +224,21 @@ if ! "$NGINX_BIN" -t -c "$TMP_MAIN_CONF" >/dev/null 2>&1; then
   exit 1
 fi
 
-# Atomically apply validated configuration, restoring backup on any unexpected failure
-if ! cp "$TMP_CONF" "$CONF_FILE"; then
-  cp -p "$BACKUP_CONF" "$CONF_FILE" || true
-  echo "[SubVault Edge Nginx] ERROR: Failed writing $CONF_FILE; restored original configuration." >&2
+# Create the final temporary file in the same directory as $CONF_FILE (same filesystem,
+# hidden non-*.conf filename), preserve original mode & ownership, then atomically rename via mv.
+STAGED_TARGET="$(mktemp "$CONF_DIR/.${CONF_BASE}.tmp.XXXXXX")"
+cat "$TMP_CONF" > "$STAGED_TARGET"
+chmod "$ORIG_MODE" "$STAGED_TARGET"
+if [ -n "$ORIG_OWNER" ]; then
+  if [ "$(id -u)" -eq 0 ]; then
+    chown "$ORIG_OWNER" "$STAGED_TARGET"
+  else
+    chown "$ORIG_OWNER" "$STAGED_TARGET" 2>/dev/null || true
+  fi
+fi
+
+if ! mv -f "$STAGED_TARGET" "$CONF_FILE"; then
+  echo "[SubVault Edge Nginx] ERROR: Failed atomically replacing $CONF_FILE; original configuration preserved." >&2
   exit 1
 fi
+STAGED_TARGET=""

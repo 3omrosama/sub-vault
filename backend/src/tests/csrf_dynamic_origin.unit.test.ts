@@ -22,6 +22,32 @@ import { errorHandler } from '../middleware/errorHandler.js';
 import { createTrustProxyFn, resolveRequestPublicOrigin } from '../middleware/origin.js';
 import { requestIdMiddleware } from '../middleware/requestId.js';
 
+function resolveRealNginxBin(): string | null {
+  const candidates = [process.env.NGINX_BIN, '/usr/sbin/nginx', '/usr/bin/nginx'].filter(
+    (p): p is string => Boolean(p && p.trim())
+  );
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      const check = spawnSync(candidate, ['-v'], { encoding: 'utf8' });
+      const versionOutput = `${check.stdout ?? ''}${check.stderr ?? ''}`;
+      if (check.status === 0 && /nginx version:/i.test(versionOutput)) {
+        return candidate;
+      }
+    } catch {
+      // continue checking next candidate
+    }
+  }
+  return null;
+}
+
+const REAL_NGINX_BIN = resolveRealNginxBin();
+if (process.env.REQUIRE_REAL_NGINX === 'true' && !REAL_NGINX_BIN) {
+  throw new Error(
+    'REQUIRE_REAL_NGINX=true but no real nginx binary was found (refusing to skip real Nginx tests).'
+  );
+}
+
 function createUnitEnv(overrides: Record<string, string | undefined> = {}): AppEnv {
   const base: Record<string, string | undefined> = {
     NODE_ENV: 'test',
@@ -486,6 +512,16 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
       .send({});
     expect(missingCookie.status).toBe(403);
     expect(missingCookie.body.error.code).toBe('CSRF_TOKEN_INVALID');
+
+    // 4. Auth cookie with both Origin and Referer omitted still enforces Double-Submit CSRF
+    const omittedOriginNoCsrf = await request(app)
+      .post('/api/v1/mutate')
+      .set('Host', 'dynamic-domain.example.com')
+      .set('X-Forwarded-Proto', 'https')
+      .set('Cookie', `${ACCESS_COOKIE_NAME}=fake.jwt.token; ${CSRF_COOKIE_NAME}=${csrfToken}`)
+      .send({});
+    expect(omittedOriginNoCsrf.status).toBe(403);
+    expect(omittedOriginNoCsrf.body.error.code).toBe('CSRF_TOKEN_INVALID');
   });
 
   it('permits Same-Origin requests carrying authentication cookies with a valid matching CSRF double-submit token', async () => {
@@ -612,9 +648,11 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
     expect(nginxConf).toContain('proxy_set_header X-Forwarded-Proto $subvault_forwarded_proto;');
     expect(entrypointScript).toContain('TRUSTED_UPSTREAM_PROXY_CIDRS');
     expect(entrypointScript).toContain('-t -c');
+    expect(entrypointScript).toContain('mv -f "$STAGED_TARGET" "$CONF_FILE"');
+    expect(entrypointScript).not.toContain('cp "$TMP_CONF" "$CONF_FILE"');
   });
 
-  it('validates CIDR entries in 15-configure-trusted-proxies.sh, runs nginx -t, and preserves original config on failure', () => {
+  it('validates shell/CIDR parsing in 15-configure-trusted-proxies.sh and preserves original config on invalid CIDR or nginx -t error without claiming real nginx -t success', () => {
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
     const scriptPath = path.resolve(
       currentDir,
@@ -625,7 +663,7 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
       'utf8'
     );
 
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'subvault-nginx-script-test-'));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'subvault-nginx-shell-test-'));
     try {
       const confDir = path.join(tmpDir, 'conf.d');
       fs.mkdirSync(confDir, { recursive: true });
@@ -638,29 +676,46 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
           `pid ${path.join(tmpDir, 'nginx.pid')};`,
           'events { worker_connections 64; }',
           'http {',
-          `  client_body_temp_path ${path.join(tmpDir, 'body')};`,
-          `  proxy_temp_path ${path.join(tmpDir, 'proxy')};`,
-          `  fastcgi_temp_path ${path.join(tmpDir, 'fastcgi')};`,
-          `  uwsgi_temp_path ${path.join(tmpDir, 'uwsgi')};`,
-          `  scgi_temp_path ${path.join(tmpDir, 'scgi')};`,
-          '  access_log off;',
-          `  error_log ${path.join(tmpDir, 'error.log')} warn;`,
           `  include ${confDir}/*.conf;`,
           '}',
         ].join('\n'),
         'utf8'
       );
 
-      // Stub nginx binary when /usr/sbin/nginx is absent (e.g. minimal node container)
-      const stubNginx = path.join(tmpDir, 'stub-nginx.sh');
-      fs.writeFileSync(stubNginx, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      // Failing nginx mock is used strictly to verify error-path preservation when nginx -t exits non-zero;
+      // real nginx -t success is tested exclusively in the separate Real Nginx test block below.
       const failingNginx = path.join(tmpDir, 'fail-nginx.sh');
       fs.writeFileSync(failingNginx, '#!/bin/sh\necho "simulated nginx -t failure" >&2\nexit 1\n', {
         mode: 0o755,
       });
-      const nginxBin = fs.existsSync('/usr/sbin/nginx') ? '/usr/sbin/nginx' : stubNginx;
 
-      // 1. Invalid CIDRs must fail non-zero and preserve original config byte-for-byte
+      const resetConfWithMode = (mode = 0o640) => {
+        fs.writeFileSync(confFile, testableDefaultConf, 'utf8');
+        fs.chmodSync(confFile, mode);
+        return fs.statSync(confFile);
+      };
+
+      // 1. Empty TRUSTED_UPSTREAM_PROXY_CIDRS exits 0 immediately without invoking nginx or touching default.conf
+      const emptyBeforeStat = resetConfWithMode(0o640);
+      const emptyRes = spawnSync('/bin/sh', [scriptPath], {
+        env: {
+          ...process.env,
+          CONF_FILE: confFile,
+          NGINX_MAIN_CONF: mainNginxConf,
+          NGINX_BIN: failingNginx, // proves nginx is never invoked when env is empty
+          TRUSTED_UPSTREAM_PROXY_CIDRS: '',
+        },
+        encoding: 'utf8',
+      });
+      expect(emptyRes.status).toBe(0);
+      const emptyAfterStat = fs.statSync(confFile);
+      expect(fs.readFileSync(confFile, 'utf8')).toBe(testableDefaultConf);
+      expect(emptyAfterStat.ino).toBe(emptyBeforeStat.ino);
+      expect(emptyAfterStat.mode & 0o777).toBe(0o640);
+      expect(emptyAfterStat.uid).toBe(emptyBeforeStat.uid);
+      expect(emptyAfterStat.gid).toBe(emptyBeforeStat.gid);
+
+      // 2. Invalid CIDRs fail during shell/awk validation before nginx -t and leave default.conf untouched
       const invalidInputs = [
         '999.1.2.3/24',
         '192.168.1.0/33',
@@ -674,23 +729,28 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
         ',',
       ];
       for (const badCidrs of invalidInputs) {
-        fs.writeFileSync(confFile, testableDefaultConf, 'utf8');
+        const beforeStat = resetConfWithMode(0o644);
         const res = spawnSync('/bin/sh', [scriptPath], {
           env: {
             ...process.env,
             CONF_FILE: confFile,
             NGINX_MAIN_CONF: mainNginxConf,
-            NGINX_BIN: nginxBin,
+            NGINX_BIN: failingNginx,
             TRUSTED_UPSTREAM_PROXY_CIDRS: badCidrs,
           },
           encoding: 'utf8',
         });
         expect(res.status).not.toBe(0);
+        expect(res.stderr).not.toContain("failed 'nginx -t'");
+        const afterStat = fs.statSync(confFile);
         expect(fs.readFileSync(confFile, 'utf8')).toBe(testableDefaultConf);
+        expect(afterStat.ino).toBe(beforeStat.ino);
+        expect(afterStat.mode & 0o777).toBe(0o644);
+        expect(fs.readdirSync(confDir)).toEqual(['default.conf']);
       }
 
-      // 2. Failing nginx -t must preserve original config byte-for-byte
-      fs.writeFileSync(confFile, testableDefaultConf, 'utf8');
+      // 3. Non-zero nginx -t aborts before atomic mv and preserves default.conf byte-for-byte & same inode
+      const failBeforeStat = resetConfWithMode(0o640);
       const failTestRes = spawnSync('/bin/sh', [scriptPath], {
         env: {
           ...process.env,
@@ -703,45 +763,184 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
       });
       expect(failTestRes.status).not.toBe(0);
       expect(failTestRes.stderr).toContain("failed 'nginx -t'");
+      const failAfterStat = fs.statSync(confFile);
       expect(fs.readFileSync(confFile, 'utf8')).toBe(testableDefaultConf);
-
-      // 3. Valid CIDRs pass nginx -t and apply cleanly
-      fs.writeFileSync(confFile, testableDefaultConf, 'utf8');
-      const okRes = spawnSync('/bin/sh', [scriptPath], {
-        env: {
-          ...process.env,
-          CONF_FILE: confFile,
-          NGINX_MAIN_CONF: mainNginxConf,
-          NGINX_BIN: nginxBin,
-          TRUSTED_UPSTREAM_PROXY_CIDRS: '127.0.0.1/32, ::1/128, 192.168.2.10/32, 2001:db8::/64',
-        },
-        encoding: 'utf8',
-      });
-      expect(okRes.status).toBe(0);
-      const updatedConf = fs.readFileSync(confFile, 'utf8');
-      expect(updatedConf).toContain('192.168.2.10/32 1;');
-      expect(updatedConf).toContain('2001:db8::/64 1;');
-
-      // 4. "none" removes all upstream trust entries and passes nginx -t
-      const noneRes = spawnSync('/bin/sh', [scriptPath], {
-        env: {
-          ...process.env,
-          CONF_FILE: confFile,
-          NGINX_MAIN_CONF: mainNginxConf,
-          NGINX_BIN: nginxBin,
-          TRUSTED_UPSTREAM_PROXY_CIDRS: 'NONE',
-        },
-        encoding: 'utf8',
-      });
-      expect(noneRes.status).toBe(0);
-      const noneConf = fs.readFileSync(confFile, 'utf8');
-      expect(noneConf).toContain('default 0;');
-      expect(noneConf).not.toContain('192.168.2.10/32 1;');
-      expect(noneConf).not.toContain('127.0.0.1/32 1;');
+      expect(failAfterStat.ino).toBe(failBeforeStat.ino);
+      expect(failAfterStat.mode & 0o777).toBe(0o640);
+      expect(fs.readdirSync(confDir)).toEqual(['default.conf']);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it.runIf(Boolean(REAL_NGINX_BIN))(
+    'executes 15-configure-trusted-proxies.sh against REAL nginx -t (empty, IPv4, IPv6, none, and real nginx -t failure)',
+    () => {
+      const currentDir = path.dirname(fileURLToPath(import.meta.url));
+      const scriptPath = path.resolve(
+        currentDir,
+        '../../../docker/nginx/15-configure-trusted-proxies.sh'
+      );
+      const defaultConfRaw = fs.readFileSync(
+        path.resolve(currentDir, '../../../docker/nginx/default.conf'),
+        'utf8'
+      );
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'subvault-real-nginx-script-test-'));
+      try {
+        const confDir = path.join(tmpDir, 'conf.d');
+        fs.mkdirSync(confDir, { recursive: true });
+        for (const sub of ['body', 'proxy', 'fastcgi', 'uwsgi', 'scgi']) {
+          fs.mkdirSync(path.join(tmpDir, sub), { recursive: true });
+        }
+        const confFile = path.join(confDir, 'default.conf');
+        const testableDefaultConf = defaultConfRaw.replace(/subvault-api:4000/g, '127.0.0.1:4000');
+        const mainNginxConf = path.join(tmpDir, 'nginx.conf');
+        fs.writeFileSync(
+          mainNginxConf,
+          [
+            `pid ${path.join(tmpDir, 'nginx.pid')};`,
+            'events { worker_connections 64; }',
+            'http {',
+            `  client_body_temp_path ${path.join(tmpDir, 'body')};`,
+            `  proxy_temp_path ${path.join(tmpDir, 'proxy')};`,
+            `  fastcgi_temp_path ${path.join(tmpDir, 'fastcgi')};`,
+            `  uwsgi_temp_path ${path.join(tmpDir, 'uwsgi')};`,
+            `  scgi_temp_path ${path.join(tmpDir, 'scgi')};`,
+            '  access_log off;',
+            `  error_log ${path.join(tmpDir, 'error.log')} warn;`,
+            `  include ${confDir}/*.conf;`,
+            '}',
+          ].join('\n'),
+          'utf8'
+        );
+
+        const resetConfWithMode = (mode = 0o640) => {
+          fs.writeFileSync(confFile, testableDefaultConf, 'utf8');
+          fs.chmodSync(confFile, mode);
+          return fs.statSync(confFile);
+        };
+
+        // 0. Empty TRUSTED_UPSTREAM_PROXY_CIDRS leaves default.conf untouched and valid under REAL nginx -t
+        const emptyBeforeStat = resetConfWithMode(0o640);
+        const emptyRes = spawnSync('/bin/sh', [scriptPath], {
+          env: {
+            ...process.env,
+            CONF_FILE: confFile,
+            NGINX_MAIN_CONF: mainNginxConf,
+            NGINX_BIN: REAL_NGINX_BIN!,
+            TRUSTED_UPSTREAM_PROXY_CIDRS: '',
+          },
+          encoding: 'utf8',
+        });
+        expect(emptyRes.status).toBe(0);
+        const emptyAfterStat = fs.statSync(confFile);
+        expect(fs.readFileSync(confFile, 'utf8')).toBe(testableDefaultConf);
+        expect(emptyAfterStat.ino).toBe(emptyBeforeStat.ino);
+        expect(emptyAfterStat.mode & 0o777).toBe(0o640);
+        expect(emptyAfterStat.uid).toBe(emptyBeforeStat.uid);
+        expect(emptyAfterStat.gid).toBe(emptyBeforeStat.gid);
+        expect(fs.readdirSync(confDir)).toEqual(['default.conf']);
+        expect(spawnSync(REAL_NGINX_BIN!, ['-t', '-c', mainNginxConf]).status).toBe(0);
+
+        // 1. Valid IPv4 CIDR passes REAL nginx -t, atomically swaps via mv (new inode), and preserves mode/owner
+        const ipv4BeforeStat = resetConfWithMode(0o640);
+        const ipv4Res = spawnSync('/bin/sh', [scriptPath], {
+          env: {
+            ...process.env,
+            CONF_FILE: confFile,
+            NGINX_MAIN_CONF: mainNginxConf,
+            NGINX_BIN: REAL_NGINX_BIN!,
+            TRUSTED_UPSTREAM_PROXY_CIDRS: '192.168.2.10/32',
+          },
+          encoding: 'utf8',
+        });
+        expect(ipv4Res.status).toBe(0);
+        const ipv4AfterStat = fs.statSync(confFile);
+        expect(fs.readFileSync(confFile, 'utf8')).toContain('192.168.2.10/32 1;');
+        expect(ipv4AfterStat.ino).not.toBe(ipv4BeforeStat.ino);
+        expect(ipv4AfterStat.mode & 0o777).toBe(0o640);
+        expect(ipv4AfterStat.uid).toBe(ipv4BeforeStat.uid);
+        expect(ipv4AfterStat.gid).toBe(ipv4BeforeStat.gid);
+        expect(fs.readdirSync(confDir)).toEqual(['default.conf']);
+        expect(spawnSync(REAL_NGINX_BIN!, ['-t', '-c', mainNginxConf]).status).toBe(0);
+
+        // 2. Valid IPv6 CIDRs pass REAL nginx -t, atomically swap via mv, and preserve mode/owner
+        const ipv6BeforeStat = resetConfWithMode(0o644);
+        const ipv6Res = spawnSync('/bin/sh', [scriptPath], {
+          env: {
+            ...process.env,
+            CONF_FILE: confFile,
+            NGINX_MAIN_CONF: mainNginxConf,
+            NGINX_BIN: REAL_NGINX_BIN!,
+            TRUSTED_UPSTREAM_PROXY_CIDRS: '2001:db8::/64, ::1/128',
+          },
+          encoding: 'utf8',
+        });
+        expect(ipv6Res.status).toBe(0);
+        const ipv6AfterStat = fs.statSync(confFile);
+        const ipv6Conf = fs.readFileSync(confFile, 'utf8');
+        expect(ipv6Conf).toContain('2001:db8::/64 1;');
+        expect(ipv6Conf).toContain('::1/128 1;');
+        expect(ipv6AfterStat.ino).not.toBe(ipv6BeforeStat.ino);
+        expect(ipv6AfterStat.mode & 0o777).toBe(0o644);
+        expect(ipv6AfterStat.uid).toBe(ipv6BeforeStat.uid);
+        expect(ipv6AfterStat.gid).toBe(ipv6BeforeStat.gid);
+        expect(fs.readdirSync(confDir)).toEqual(['default.conf']);
+        expect(spawnSync(REAL_NGINX_BIN!, ['-t', '-c', mainNginxConf]).status).toBe(0);
+
+        // 3. "none" removes all upstream trust entries, passes REAL nginx -t, and preserves mode/owner
+        const noneBeforeStat = fs.statSync(confFile);
+        const noneRes = spawnSync('/bin/sh', [scriptPath], {
+          env: {
+            ...process.env,
+            CONF_FILE: confFile,
+            NGINX_MAIN_CONF: mainNginxConf,
+            NGINX_BIN: REAL_NGINX_BIN!,
+            TRUSTED_UPSTREAM_PROXY_CIDRS: 'NONE',
+          },
+          encoding: 'utf8',
+        });
+        expect(noneRes.status).toBe(0);
+        const noneAfterStat = fs.statSync(confFile);
+        const noneConf = fs.readFileSync(confFile, 'utf8');
+        expect(noneConf).toContain('default 0;');
+        expect(noneConf).not.toContain('2001:db8::/64 1;');
+        expect(noneConf).not.toContain('127.0.0.1/32 1;');
+        expect(noneAfterStat.ino).not.toBe(noneBeforeStat.ino);
+        expect(noneAfterStat.mode & 0o777).toBe(0o644);
+        expect(noneAfterStat.uid).toBe(noneBeforeStat.uid);
+        expect(noneAfterStat.gid).toBe(noneBeforeStat.gid);
+        expect(fs.readdirSync(confDir)).toEqual(['default.conf']);
+        expect(spawnSync(REAL_NGINX_BIN!, ['-t', '-c', mainNginxConf]).status).toBe(0);
+
+        // 4. REAL nginx -t failure (sibling invalid directive rejected by actual nginx binary)
+        // must fail non-zero and preserve default.conf byte-for-byte & same inode
+        const brokenBeforeStat = resetConfWithMode(0o640);
+        const brokenSibling = path.join(confDir, 'broken.conf');
+        fs.writeFileSync(brokenSibling, 'invalid_subvault_directive_for_real_nginx_t;\n', 'utf8');
+        const realFailRes = spawnSync('/bin/sh', [scriptPath], {
+          env: {
+            ...process.env,
+            CONF_FILE: confFile,
+            NGINX_MAIN_CONF: mainNginxConf,
+            NGINX_BIN: REAL_NGINX_BIN!,
+            TRUSTED_UPSTREAM_PROXY_CIDRS: '192.168.2.10/32',
+          },
+          encoding: 'utf8',
+        });
+        expect(realFailRes.status).not.toBe(0);
+        expect(realFailRes.stderr).toContain("failed 'nginx -t'");
+        const brokenAfterStat = fs.statSync(confFile);
+        expect(fs.readFileSync(confFile, 'utf8')).toBe(testableDefaultConf);
+        expect(brokenAfterStat.ino).toBe(brokenBeforeStat.ino);
+        expect(brokenAfterStat.mode & 0o777).toBe(0o640);
+        expect(fs.readdirSync(confDir).sort()).toEqual(['broken.conf', 'default.conf']);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  );
 
   it('rejects requests from untrusted private-network addresses (RFC1918, ULA, link-local) and fails closed on insufficient proxy trust', async () => {
     // 1. Default TRUSTED_PROXY_CIDRS ("loopback") must NOT trust any RFC1918/private/link-local peer
@@ -858,10 +1057,11 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
     expect(forgedDirectToEdge.status).toBe(403);
     expect(forgedDirectToEdge.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
     expect(forgedDirectToEdge.headers['access-control-allow-origin']).toBeUndefined();
+  });
 
-    // Step B: If /usr/sbin/nginx is available on this host, execute a real Nginx -> Express E2E check
-    // verifying Nginx geo + map strips forged X-Forwarded-Proto from an untrusted peer.
-    if (fs.existsSync('/usr/sbin/nginx')) {
+  it.runIf(Boolean(REAL_NGINX_BIN))(
+    'runs REAL Nginx -> Express E2E verifying untrusted peer forging X-Forwarded-Proto: https is stripped and rejected',
+    async () => {
       const currentDir = path.dirname(fileURLToPath(import.meta.url));
       const baseNginxConf = fs.readFileSync(
         path.resolve(currentDir, '../../../docker/nginx/default.conf'),
@@ -869,11 +1069,16 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
       );
 
       const expressServer = http.createServer(
-        wrapWithSimulatedPeerIp(buildTestApp(createUnitEnv({
-          CORS_ORIGIN: '',
-          TRUST_PROXY_HOPS: '2',
-          TRUSTED_PROXY_CIDRS: 'loopback',
-        })), '127.0.0.1')
+        wrapWithSimulatedPeerIp(
+          buildTestApp(
+            createUnitEnv({
+              CORS_ORIGIN: '',
+              TRUST_PROXY_HOPS: '2',
+              TRUSTED_PROXY_CIDRS: 'loopback',
+            })
+          ),
+          '127.0.0.1'
+        )
       );
       await new Promise<void>((resolve) => expressServer.listen(0, '127.0.0.1', () => resolve()));
       const expressPort = (expressServer.address() as { port: number }).port;
@@ -881,7 +1086,6 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'subvault-nginx-test-'));
       let nginxProc: ChildProcess | null = null;
       try {
-        // Probe a free port for Nginx
         const probeSock = http.createServer();
         await new Promise<void>((resolve) => probeSock.listen(0, '127.0.0.1', () => resolve()));
         const nginxPort = (probeSock.address() as { port: number }).port;
@@ -914,11 +1118,12 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
           'utf8'
         );
 
-        nginxProc = spawn('/usr/sbin/nginx', ['-g', 'daemon off;', '-c', path.join(tmpDir, 'nginx.conf')], {
-          stdio: 'ignore',
-        });
+        nginxProc = spawn(
+          REAL_NGINX_BIN!,
+          ['-g', 'daemon off;', '-c', path.join(tmpDir, 'nginx.conf')],
+          { stdio: 'ignore' }
+        );
 
-        // Wait for real Nginx listener
         for (let i = 0; i < 30; i += 1) {
           try {
             const probe = await fetch(`http://127.0.0.1:${nginxPort}/api/v1/probe`);
@@ -956,7 +1161,7 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     }
-  });
+  );
 
   it('supports the legitimate aaPanel -> Edge Nginx -> Express HTTPS chain and legitimate HTTP/HTTPS deployments', async () => {
     const dockerEnv = createUnitEnv({
@@ -1036,9 +1241,43 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
       .send({});
     expect(lanMutation.status).toBe(200);
 
-    // 3. If /usr/sbin/nginx is available on this host, execute a real Nginx -> Express E2E check
-    // verifying trusted upstream aaPanel proxy preserves X-Forwarded-Proto: https and client IP.
-    if (fs.existsSync('/usr/sbin/nginx')) {
+    // 3. Verified non-172.28.0.1 aaPanel source IP on LAN (e.g., 192.168.2.10/32)
+    // vs untrusted LAN neighbor (192.168.2.99)
+    const lanAaPanelEnv = createUnitEnv({
+      NODE_ENV: 'production',
+      CORS_ORIGIN: '',
+      PUBLIC_APP_URL: 'https://vault.customer.com',
+      COOKIE_SECURE: 'true',
+      TRUST_PROXY_HOPS: '2',
+      EDGE_NET_SUBNET: '172.28.0.0/24',
+      TRUSTED_PROXY_CIDRS: 'loopback,172.28.0.0/24,192.168.2.10/32',
+    });
+    const lanAaPanelApp = wrapWithSimulatedPeerIp(buildTestApp(lanAaPanelEnv), '172.28.0.3');
+
+    const trustedAaPanelProbe = await request(lanAaPanelApp)
+      .get('/api/v1/probe')
+      .set('Host', 'vault.customer.com')
+      .set('X-Forwarded-Proto', 'https')
+      .set('X-Forwarded-For', '203.0.113.88, 192.168.2.10');
+    expect(trustedAaPanelProbe.status).toBe(200);
+    expect(trustedAaPanelProbe.body).toEqual({
+      ok: true,
+      ip: '203.0.113.88',
+      protocol: 'https',
+    });
+
+    const untrustedLanProbe = await request(lanAaPanelApp)
+      .get('/api/v1/probe')
+      .set('Host', '192.168.2.251:1721')
+      .set('X-Forwarded-Proto', 'http')
+      .set('X-Forwarded-For', '8.8.8.8, 192.168.2.99');
+    expect(untrustedLanProbe.status).toBe(200);
+    expect(untrustedLanProbe.body.ip).toBe('192.168.2.99');
+  });
+
+  it.runIf(Boolean(REAL_NGINX_BIN))(
+    'runs REAL Nginx -> Express E2E verifying trusted upstream proxy preserves X-Forwarded-Proto: https and client IP',
+    async () => {
       const currentDir = path.dirname(fileURLToPath(import.meta.url));
       const baseNginxConf = fs.readFileSync(
         path.resolve(currentDir, '../../../docker/nginx/default.conf'),
@@ -1094,7 +1333,7 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
         );
 
         nginxProc = spawn(
-          '/usr/sbin/nginx',
+          REAL_NGINX_BIN!,
           ['-g', 'daemon off;', '-c', path.join(tmpDir, 'nginx.conf')],
           { stdio: 'ignore' }
         );
@@ -1157,40 +1396,7 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     }
-
-    // 4. Verified non-172.28.0.1 aaPanel source IP on LAN (e.g., 192.168.2.10/32)
-    // vs untrusted LAN neighbor (192.168.2.99)
-    const lanAaPanelEnv = createUnitEnv({
-      NODE_ENV: 'production',
-      CORS_ORIGIN: '',
-      PUBLIC_APP_URL: 'https://vault.customer.com',
-      COOKIE_SECURE: 'true',
-      TRUST_PROXY_HOPS: '2',
-      EDGE_NET_SUBNET: '172.28.0.0/24',
-      TRUSTED_PROXY_CIDRS: 'loopback,172.28.0.0/24,192.168.2.10/32',
-    });
-    const lanAaPanelApp = wrapWithSimulatedPeerIp(buildTestApp(lanAaPanelEnv), '172.28.0.3');
-
-    const trustedAaPanelProbe = await request(lanAaPanelApp)
-      .get('/api/v1/probe')
-      .set('Host', 'vault.customer.com')
-      .set('X-Forwarded-Proto', 'https')
-      .set('X-Forwarded-For', '203.0.113.88, 192.168.2.10');
-    expect(trustedAaPanelProbe.status).toBe(200);
-    expect(trustedAaPanelProbe.body).toEqual({
-      ok: true,
-      ip: '203.0.113.88',
-      protocol: 'https',
-    });
-
-    const untrustedLanProbe = await request(lanAaPanelApp)
-      .get('/api/v1/probe')
-      .set('Host', '192.168.2.251:1721')
-      .set('X-Forwarded-Proto', 'http')
-      .set('X-Forwarded-For', '8.8.8.8, 192.168.2.99');
-    expect(untrustedLanProbe.status).toBe(200);
-    expect(untrustedLanProbe.body.ip).toBe('192.168.2.99');
-  });
+  );
 
   it('defaults production Compose CORS_ORIGIN to empty so Dynamic Same-Origin applies without forcing a static LAN allowlist', async () => {
     const currentDir = path.dirname(fileURLToPath(import.meta.url));

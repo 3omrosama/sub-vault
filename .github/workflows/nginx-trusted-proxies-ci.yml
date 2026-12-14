@@ -1,0 +1,89 @@
+name: Reverse Proxy & Nginx Entrypoint Security CI
+
+on:
+  push:
+    paths:
+      - 'docker/nginx/**'
+      - 'docker/frontend.Dockerfile'
+      - 'docker-compose.yml'
+      - 'docker-compose.dev.yml'
+      - '.env.docker.example'
+      - 'backend/src/middleware/origin.ts'
+      - 'backend/src/middleware/csrf.ts'
+      - 'backend/src/config/env.ts'
+      - 'backend/src/app.ts'
+      - 'backend/src/tests/csrf_dynamic_origin.unit.test.ts'
+      - 'backend/src/tests/phase2.bootstrap_env.integration.test.ts'
+      - 'scripts/test-nginx-trusted-proxies.sh'
+      - '.github/workflows/nginx-trusted-proxies-ci.yml'
+  pull_request:
+    paths:
+      - 'docker/nginx/**'
+      - 'docker/frontend.Dockerfile'
+      - 'docker-compose.yml'
+      - 'docker-compose.dev.yml'
+      - '.env.docker.example'
+      - 'backend/src/middleware/origin.ts'
+      - 'backend/src/middleware/csrf.ts'
+      - 'backend/src/config/env.ts'
+      - 'backend/src/app.ts'
+      - 'backend/src/tests/csrf_dynamic_origin.unit.test.ts'
+      - 'backend/src/tests/phase2.bootstrap_env.integration.test.ts'
+      - 'scripts/test-nginx-trusted-proxies.sh'
+      - '.github/workflows/nginx-trusted-proxies-ci.yml'
+  workflow_dispatch:
+
+jobs:
+  nginx-alpine-entrypoint-test:
+    name: Real nginx:1.27-alpine Entrypoint & Atomic Replace Test
+    runs-on: ubuntu-latest
+    container:
+      image: nginx:1.27-alpine
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify POSIX shell syntax
+        run: /bin/sh -n docker/nginx/15-configure-trusted-proxies.sh
+
+      - name: Run real Nginx 1.27 verification (empty, IPv4, IPv6, none, invalid CIDR, real nginx -t failure)
+        run: /bin/sh scripts/test-nginx-trusted-proxies.sh
+
+  backend-origin-csrf-with-real-nginx:
+    name: Backend Dynamic Origin, CSRF & Real Nginx E2E Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install real Nginx
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx
+          /usr/sbin/nginx -v
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: TypeScript typecheck (lint)
+        working-directory: backend
+        run: npm run lint
+
+      - name: Run Dynamic Origin, CSRF & Real Nginx tests (fail if any test is skipped)
+        working-directory: backend
+        env:
+          NGINX_BIN: /usr/sbin/nginx
+          REQUIRE_REAL_NGINX: 'true'
+        run: npx vitest run src/tests/csrf_dynamic_origin.unit.test.ts
+
+      - name: Validate Docker Compose profiles & secret env config
+        working-directory: backend
+        run: npx vitest run src/tests/phase2.bootstrap_env.integration.test.ts -t "loads Docker Secret|validates Production"
