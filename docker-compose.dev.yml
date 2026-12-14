@@ -96,8 +96,8 @@ services:
       HOST: 0.0.0.0
       PORT: "4000"
       TRUST_PROXY_HOPS: "1"
-      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-loopback,172.29.0.0/24}
-      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://localhost:1721}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS-loopback,172.29.0.0/24}
+      CORS_ORIGIN: ${CORS_ORIGIN-http://localhost:3000,http://localhost:1721}
       PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:3000}
       COOKIE_SECURE: "false"
       LOG_LEVEL: debug
@@ -141,7 +141,7 @@ services:
       NODE_ENV: development
       LOG_LEVEL: debug
       WORKER_INTERVAL_MS: ${WORKER_INTERVAL_MS:-30000}
-      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://localhost:1721}
+      CORS_ORIGIN: ${CORS_ORIGIN-http://localhost:3000,http://localhost:1721}
       PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:3000}
       COOKIE_SECURE: "false"
       DB_HOST: postgres

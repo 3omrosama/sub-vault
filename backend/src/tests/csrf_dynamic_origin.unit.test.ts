@@ -1191,4 +1191,56 @@ describe('Dynamic Same-Origin CORS, Trusted Reverse Proxy & CSRF Protection (Uni
     expect(untrustedLanProbe.status).toBe(200);
     expect(untrustedLanProbe.body.ip).toBe('192.168.2.99');
   });
+
+  it('defaults production Compose CORS_ORIGIN to empty so Dynamic Same-Origin applies without forcing a static LAN allowlist', async () => {
+    const currentDir = path.dirname(fileURLToPath(import.meta.url));
+    const prodCompose = fs.readFileSync(
+      path.resolve(currentDir, '../../../docker-compose.yml'),
+      'utf8'
+    );
+    expect(prodCompose).toContain('CORS_ORIGIN: ${CORS_ORIGIN:-}');
+    expect(prodCompose).not.toContain('CORS_ORIGIN: ${CORS_ORIGIN:-http://');
+    expect(prodCompose).not.toContain('CORS_ORIGIN: *');
+    expect(prodCompose).toContain('TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS-loopback,172.28.0.0/24}');
+
+    const env = createUnitEnv({
+      NODE_ENV: 'production',
+      CORS_ORIGIN: '',
+      PUBLIC_APP_URL: 'https://vault.customer.com',
+      COOKIE_SECURE: 'true',
+      TRUST_PROXY_HOPS: '2',
+      TRUSTED_PROXY_CIDRS: 'loopback,172.28.0.0/24',
+    });
+    const fakeDbRuntime = {
+      pool: { query: async () => ({ rows: [{ ok: 1 }] }) },
+      db: {},
+    } as unknown as DbRuntime;
+    const edgeApp = wrapWithSimulatedPeerIp(createApp({ env, dbRuntime: fakeDbRuntime }), '172.28.0.3');
+
+    // Cross-origin request from the old LAN URL against the HTTPS domain must be rejected when CORS_ORIGIN is empty
+    const crossOriginLanRes = await request(edgeApp)
+      .post('/api/v1/auth/login')
+      .set('Host', 'vault.customer.com')
+      .set('X-Forwarded-Host', 'vault.customer.com')
+      .set('X-Forwarded-Proto', 'https')
+      .set('X-Forwarded-For', '203.0.113.77, 172.28.0.1')
+      .set('Origin', 'http://192.168.2.251:1721')
+      .send({ email: 'admin@example.com', password: 'Password123!' });
+    expect(crossOriginLanRes.status).toBe(403);
+    expect(crossOriginLanRes.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
+    expect(crossOriginLanRes.headers['access-control-allow-origin']).toBeUndefined();
+
+    // Dynamic Same-Origin for the LAN URL itself still works when actually served on http://192.168.2.251:1721
+    const sameOriginLanOptions = await request(edgeApp)
+      .options('/api/v1/auth/login')
+      .set('Host', '192.168.2.251:1721')
+      .set('X-Forwarded-Host', '192.168.2.251:1721')
+      .set('X-Forwarded-Proto', 'http')
+      .set('Origin', 'http://192.168.2.251:1721')
+      .set('Access-Control-Request-Method', 'POST');
+    expect(sameOriginLanOptions.status).toBe(204);
+    expect(sameOriginLanOptions.headers['access-control-allow-origin']).toBe(
+      'http://192.168.2.251:1721'
+    );
+  });
 });

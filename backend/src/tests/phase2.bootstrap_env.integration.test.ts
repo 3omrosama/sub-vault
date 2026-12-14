@@ -321,6 +321,10 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
       'service_completed_successfully'
     );
     expect(prod.services['subvault-api'].environment.COOKIE_SECURE).toBe('${COOKIE_SECURE:-false}');
+    expect(prod.services['subvault-api'].environment.CORS_ORIGIN).toBe('${CORS_ORIGIN:-}');
+    expect(prod.services['subvault-api'].environment.TRUSTED_PROXY_CIDRS).toBe(
+      '${TRUSTED_PROXY_CIDRS-loopback,172.28.0.0/24}'
+    );
     expect(prod.services['subvault-api'].environment.PUBLIC_APP_URL).toBe(
       '${PUBLIC_APP_URL:-http://192.168.2.251:1721}'
     );
@@ -336,6 +340,7 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
       ])
     );
     expect(prod.services['subvault-worker'].command).toEqual(['node', 'dist/worker.js']);
+    expect(prod.services['subvault-worker'].environment.CORS_ORIGIN).toBe('${CORS_ORIGIN:-}');
     expect(prod.services['subvault-worker'].environment.PUBLIC_APP_URL).toBe(
       '${PUBLIC_APP_URL:-http://192.168.2.251:1721}'
     );
@@ -344,6 +349,9 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     );
     expect(prod.services['subvault-worker'].secrets).toContain('vault_kek');
     expect(prod.secrets.vault_kek).toBeDefined();
+    expect(prod.services['subvault-web'].environment.TRUSTED_UPSTREAM_PROXY_CIDRS).toBe(
+      '${TRUSTED_UPSTREAM_PROXY_CIDRS:-}'
+    );
     expect(prod.services['subvault-web'].ports).toEqual(['1721:80']);
     expect(prod.networks.internal_net.internal).toBe(true);
     expect(prod.volumes.subvault_pg_data).toBeDefined();
@@ -358,8 +366,17 @@ describe('Phase 2 — Docker Secrets (*_FILE), Production DB Role Bootstrap & Co
     expect(devRaw).not.toContain('1720');
     expect(dev.services.postgres.ports[0]).toMatch(/^127\.0\.0\.1:/);
     expect(dev.services['subvault-api'].ports[0]).toMatch(/^127\.0\.0\.1:/);
+    expect(dev.services['subvault-api'].environment.CORS_ORIGIN).toBe(
+      '${CORS_ORIGIN-http://localhost:3000,http://localhost:1721}'
+    );
+    expect(dev.services['subvault-api'].environment.TRUSTED_PROXY_CIDRS).toBe(
+      '${TRUSTED_PROXY_CIDRS-loopback,172.29.0.0/24}'
+    );
     expect(dev.services['subvault-api'].environment.PUBLIC_APP_URL).toBe(
       '${PUBLIC_APP_URL:-http://localhost:3000}'
+    );
+    expect(dev.services['subvault-worker'].environment.CORS_ORIGIN).toBe(
+      '${CORS_ORIGIN-http://localhost:3000,http://localhost:1721}'
     );
     expect(dev.services['subvault-worker'].environment.PUBLIC_APP_URL).toBe(
       '${PUBLIC_APP_URL:-http://localhost:3000}'
