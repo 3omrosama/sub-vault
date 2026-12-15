@@ -190,7 +190,7 @@ services:
     environment:
       TRUSTED_UPSTREAM_PROXY_CIDRS: ${TRUSTED_UPSTREAM_PROXY_CIDRS:-}
     ports:
-      - "1721:80"
+      - "${WEB_PORT:-1721}:80"
     depends_on:
       subvault-api:
         condition: service_healthy
