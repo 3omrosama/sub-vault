@@ -53,3 +53,20 @@ git pull
 docker compose --env-file .env up -d --build
 ```
 Migrations (`subvault-migrate`) run idempotently on every upgrade before `subvault-api` starts.
+
+## Deployment environment (.env)
+
+`docker-compose.yml` ships development defaults that point at `http://192.168.2.251:1720`. On a real server, create a `.env` file next to `docker-compose.yml` and never commit it:
+
+PUBLIC_APP_URL=https://subvault.example.com
+CORS_ORIGIN=https://subvault.example.com
+COOKIE_SECURE=true
+WEB_PORT=1720
+EDGE_NET_SUBNET=172.30.0.0/24
+TRUSTED_PROXY_CIDRS=loopback,172.30.0.0/24
+
+- `PUBLIC_APP_URL` and `CORS_ORIGIN` must match the public URL exactly. If they do not, login fails with "Request origin is not permitted".
+- `WEB_PORT` is the host port the web container publishes.
+- `COOKIE_SECURE=true` requires HTTPS.
+- `EDGE_NET_SUBNET` must not overlap an existing Docker network on the host.
+- `TRUSTED_PROXY_CIDRS` lets the app trust `X-Forwarded-*` headers from the reverse proxy.
