@@ -110,6 +110,8 @@ const envSchema = z
     NODE_ENV: z.enum(['development', 'test', 'staging', 'production']).default('development'),
     PORT: z.coerce.number().int().min(1).max(65535).default(4000),
     HOST: z.string().min(1).default('127.0.0.1'),
+    APP_VERSION: z.string().default('0.0.0-dev'),
+    APP_GIT_SHA: z.string().default('unknown'),
     TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(2),
     EDGE_NET_SUBNET: z
       .string()
@@ -247,6 +249,20 @@ const envSchema = z
       .max(255)
       .optional(),
     WORKER_INTERVAL_MS: z.coerce.number().int().min(5000).default(60000),
+    GITHUB_TOKEN: z.string().min(1).optional(),
+    UPDATE_CHECK_REPO: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'UPDATE_CHECK_REPO must be in owner/repo format')
+      .default('3omrosama/sub-vault'),
+    UPDATE_CHECK_BRANCH: z
+      .string()
+      .trim()
+      .min(1)
+      .refine((v) => !/[\s\r\n]/.test(v), 'UPDATE_CHECK_BRANCH must not contain whitespace')
+      .default('main'),
+    UPDATE_CHECK_TTL_SECONDS: z.coerce.number().int().min(0).default(300),
+    UPDATE_CHECK_TIMEOUT_MS: z.coerce.number().int().min(1).default(4000),
     LOG_LEVEL: z
       .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
       .default('info'),
@@ -443,9 +459,19 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
   const systemSmtpSenderName = source.SYSTEM_SMTP_SENDER_NAME?.trim() || undefined;
   const systemSmtpSenderEmail = resolveEnvOrFile(source, 'SYSTEM_SMTP_SENDER_EMAIL')?.toLowerCase();
 
+  const appVersion = source.APP_VERSION?.trim() || undefined;
+  const appGitSha = source.APP_GIT_SHA?.trim() || undefined;
+  const githubToken = resolveEnvOrFile(source, 'GITHUB_TOKEN');
+  const updateCheckRepo = source.UPDATE_CHECK_REPO?.trim() || undefined;
+  const updateCheckBranch = source.UPDATE_CHECK_BRANCH?.trim() || undefined;
+  const updateCheckTtlSeconds = source.UPDATE_CHECK_TTL_SECONDS?.trim() || undefined;
+  const updateCheckTimeoutMs = source.UPDATE_CHECK_TIMEOUT_MS?.trim() || undefined;
+
   const parsed = envSchema.safeParse({
     ...source,
     NODE_ENV: nodeEnv,
+    APP_VERSION: appVersion,
+    APP_GIT_SHA: appGitSha,
     EDGE_NET_SUBNET: edgeNetSubnet,
     TRUSTED_PROXY_CIDRS: trustedProxyCidrs,
     CORS_ORIGIN: rawCorsOrigin,
@@ -468,6 +494,11 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     SYSTEM_SMTP_PASSWORD: systemSmtpPassword,
     SYSTEM_SMTP_SENDER_NAME: systemSmtpSenderName,
     SYSTEM_SMTP_SENDER_EMAIL: systemSmtpSenderEmail,
+    GITHUB_TOKEN: githubToken,
+    UPDATE_CHECK_REPO: updateCheckRepo,
+    UPDATE_CHECK_BRANCH: updateCheckBranch,
+    UPDATE_CHECK_TTL_SECONDS: updateCheckTtlSeconds,
+    UPDATE_CHECK_TIMEOUT_MS: updateCheckTimeoutMs,
   });
 
   if (!parsed.success) {

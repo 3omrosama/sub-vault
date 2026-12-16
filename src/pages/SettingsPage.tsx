@@ -19,6 +19,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/common/ConfirmDialog';
+import { UpdateSection } from '../components/settings/UpdateSection';
 import { UsersManagementSection } from '../components/settings/UsersManagementSection';
 import { useSubVault } from '../context/SubVaultContext';
 import {
@@ -1102,6 +1103,9 @@ export const SettingsPage: React.FC = () => {
           </button>
         </div>
       </section>
+
+      {/* Section 6: System Updates */}
+      <UpdateSection />
 
       <ConfirmDialog
         open={confirmReset}

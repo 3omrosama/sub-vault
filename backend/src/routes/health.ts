@@ -1,13 +1,12 @@
 import { Router } from 'express';
 import type { Pool } from 'pg';
+import type { AppEnv } from '../config/env.js';
 import { checkDbHealth } from '../db/index.js';
 
 const PRODUCT_NAME = 'SubVault';
-// Bump APP_VERSION with each release.
-const APP_VERSION = '1.0.0';
 const API_VERSION = 'v1';
 
-export function createHealthRouter(pool: Pool): Router {
+export function createHealthRouter(pool: Pool, env: AppEnv): Router {
   const router = Router();
 
   router.get('/', (_req, res) => {
@@ -15,7 +14,7 @@ export function createHealthRouter(pool: Pool): Router {
       status: 'ok',
       product: PRODUCT_NAME,
       service: 'subvault-api',
-      version: APP_VERSION,
+      version: env.APP_VERSION,
       apiVersion: API_VERSION,
       auth: ['cookie', 'bearer'],
       timestamp: new Date().toISOString(),

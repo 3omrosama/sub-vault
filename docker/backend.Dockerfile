@@ -1,6 +1,9 @@
 # Multi-stage non-root Node.js 22 image for SubVault API, Migrations, and Worker
 FROM node:22-alpine AS builder
 
+ARG APP_VERSION=0.0.0-dev
+ARG APP_GIT_SHA=unknown
+
 WORKDIR /app/backend
 
 COPY backend/package.json backend/package-lock.json ./
@@ -13,6 +16,9 @@ RUN npm run build && cp -r src/db/migrations dist/db/migrations
 
 FROM node:22-alpine AS production
 
+ARG APP_VERSION=0.0.0-dev
+ARG APP_GIT_SHA=unknown
+
 ENV NODE_ENV=production
 WORKDIR /app/backend
 
@@ -20,6 +26,8 @@ COPY backend/package.json backend/package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder --chown=node:node /app/backend/dist ./dist
+
+ENV APP_VERSION=${APP_VERSION} APP_GIT_SHA=${APP_GIT_SHA}
 
 USER node
 

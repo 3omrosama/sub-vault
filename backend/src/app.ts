@@ -27,6 +27,7 @@ import {
   createSetupRouter,
 } from './modules/onboarding/onboarding.routes.js';
 import { createSubscriptionsRouter } from './modules/subscriptions/subscriptions.routes.js';
+import { createSystemRouter } from './modules/system/system.routes.js';
 import {
   createInvitationsRouter,
   createWorkspacesRouter,
@@ -122,7 +123,8 @@ export function createApp(deps: { env: AppEnv; dbRuntime: DbRuntime }): Express 
   );
 
   // Health & readiness probes
-  app.use('/api/v1/health', createHealthRouter(dbRuntime.pool));
+  app.use('/api/v1/health', createHealthRouter(dbRuntime.pool, env));
+  app.use('/api/v1/system', createSystemRouter(dbRuntime.db, env));
 
   // First Installation, Onboarding Invitations, & Super Admin Access Management
   app.use('/api/v1/setup', createSetupRouter(dbRuntime.db, env));
