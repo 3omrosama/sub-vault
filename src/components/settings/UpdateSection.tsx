@@ -39,6 +39,7 @@ export interface UpdateStatusDto {
     committedAt: string | null;
   } | null;
   updateAvailable: boolean | null;
+  aheadBy: number | null;
   status: 'ok' | 'unknown';
   reason?: UpdateCheckReason;
   commits: UpdateCommitItem[];
@@ -215,7 +216,8 @@ export const UpdateSection: React.FC = () => {
                   <span>{copy.updateAvailable}</span>
                 </div>
                 <span className="inline-flex items-center rounded-lg border border-amber-500/30 bg-amber-500/15 px-2.5 py-0.5 text-xs font-semibold text-amber-800 dark:text-amber-200 tabular-nums">
-                  {data.commits.length} {copy.newCommits}
+                  {data.aheadBy !== null && data.aheadBy > 0 ? data.aheadBy : data.commits.length}{' '}
+                  {copy.newCommits}
                 </span>
               </div>
 

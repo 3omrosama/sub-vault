@@ -70,3 +70,32 @@ TRUSTED_PROXY_CIDRS=loopback,172.30.0.0/24
 - `COOKIE_SECURE=true` requires HTTPS.
 - `EDGE_NET_SUBNET` must not overlap an existing Docker network on the host.
 - `TRUSTED_PROXY_CIDRS` lets the app trust `X-Forwarded-*` headers from the reverse proxy.
+
+## Version and update check
+
+SubVault bakes two build-time arguments into the `subvault-api` container image:
+
+- `APP_VERSION` (default `0.0.0-dev`): release version reported by `GET /api/v1/health` and the Settings UI.
+- `APP_GIT_SHA` (default `unknown`): commit SHA compared against upstream GitHub. **`APP_GIT_SHA` must be the full 40-character commit SHA from `git rev-parse HEAD`**, not a short SHA.
+
+### Configuration variables
+
+- `GITHUB_TOKEN` or `GITHUB_TOKEN_FILE` (optional): GitHub personal access token (or mounted Docker secret file) for higher GitHub API rate limits. Public repository checks still work anonymously at GitHub's lower rate limit.
+- `UPDATE_CHECK_REPO` (default `3omrosama/sub-vault`): upstream GitHub repository (`owner/repo`).
+- `UPDATE_CHECK_BRANCH` (default `main`): target branch to compare against.
+- `UPDATE_CHECK_TTL_SECONDS` (default `300`): in-memory cache TTL in seconds for successful (`status: 'ok'`) update checks. Failed checks are never cached.
+- `UPDATE_CHECK_TIMEOUT_MS` (default `4000`): timeout in milliseconds for GitHub API requests.
+
+### Endpoint
+
+- `GET /api/v1/system/update` — requires an authenticated user session (`401` without one). Compares the running `APP_GIT_SHA` against GitHub and reports available upstream commits in **Settings → System Updates**.
+
+> **Phase 1 note:** The update check is read-only. It only queries GitHub and displays available changes; nothing pulls, builds, or restarts containers automatically in phase 1.
+
+### Publishing a new version on the server
+
+```bash
+APP_VERSION=1.0.1 APP_GIT_SHA=$(git rev-parse HEAD) docker compose build subvault-api
+docker compose up -d subvault-api
+```
+

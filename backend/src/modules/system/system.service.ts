@@ -28,6 +28,7 @@ export interface UpdateStatusDto {
     committedAt: string | null;
   } | null;
   updateAvailable: boolean | null;
+  aheadBy: number | null;
   status: 'ok' | 'unknown';
   reason?: UpdateCheckReason;
   commits: UpdateCommitItem[];
@@ -101,6 +102,7 @@ export function buildUnknownUpdateStatus(
     },
     latest: null,
     updateAvailable: null,
+    aheadBy: null,
     status: 'unknown',
     reason,
     commits: [],
@@ -293,6 +295,7 @@ async function fetchGitHubUpdateStatus(
     },
     latest,
     updateAvailable,
+    aheadBy,
     status: 'ok',
     commits,
     checkedAt,
@@ -332,7 +335,7 @@ export async function getSystemUpdateStatus(
 
   const requestPromise = fetchGitHubUpdateStatus(env, currentCommit, branch, options)
     .then((result) => {
-      if (env.UPDATE_CHECK_TTL_SECONDS > 0) {
+      if (result.status === 'ok' && env.UPDATE_CHECK_TTL_SECONDS > 0) {
         updateStatusCache.set(cacheKey, {
           payload: result,
           expiresAt: Date.now() + env.UPDATE_CHECK_TTL_SECONDS * 1000,

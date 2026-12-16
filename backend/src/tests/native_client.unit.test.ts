@@ -3,6 +3,7 @@ import express, { type Request } from 'express';
 import type { Pool } from 'pg';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
+import { loadEnv } from '../config/env.js';
 import {
   CLIENT_TYPE_HEADER,
   extractBearerToken,
@@ -134,11 +135,23 @@ describe('CSRF middleware bearer vs cookie matrix', () => {
 
 describe('Health discovery endpoint', () => {
   it('serves GET /api/v1/health with product discovery metadata and no cookies', async () => {
+    const env = loadEnv({
+      NODE_ENV: 'test',
+      PORT: '4000',
+      HOST: '127.0.0.1',
+      TRUST_PROXY_HOPS: '1',
+      DATABASE_URL: 'postgresql://subvault_app:testpass123456@127.0.0.1:5432/subvault_unit',
+      JWT_SECRET: 'unit_test_jwt_secret_minimum_thirty_two_characters_0001',
+      COOKIE_SECRET: 'unit_test_cookie_secret_minimum_thirty_two_characters_0002',
+      VAULT_KEK: 'unit_test_vault_kek_minimum_thirty_two_characters_0003',
+      COOKIE_SECURE: 'false',
+      LOG_LEVEL: 'silent',
+    });
     const app = express();
     app.use(requestIdMiddleware);
     // GET / does not touch the database pool.
     const unusedPool = {} as Pool;
-    app.use('/api/v1/health', createHealthRouter(unusedPool));
+    app.use('/api/v1/health', createHealthRouter(unusedPool, env));
 
     const res = await request(app).get('/api/v1/health');
     expect(res.status).toBe(200);
@@ -147,7 +160,7 @@ describe('Health discovery endpoint', () => {
       status: 'ok',
       product: 'SubVault',
       service: 'subvault-api',
-      version: '1.0.0',
+      version: env.APP_VERSION,
       apiVersion: 'v1',
       auth: ['cookie', 'bearer'],
     });
