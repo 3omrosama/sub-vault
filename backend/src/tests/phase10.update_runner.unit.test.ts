@@ -187,6 +187,10 @@ describe('Phase 10 — File-Based Update Runner Service & Super-Admin Routes (Un
     const parsed = await readRunnerState(createUnitEnv({ UPDATE_RUNNER_DIR: tempDir }));
     expect(parsed).toEqual({
       ...statusPayload,
+      step: null,
+      stepIndex: null,
+      stepsTotal: null,
+      lastDurationSeconds: null,
       available: true,
     });
   });
@@ -214,10 +218,74 @@ describe('Phase 10 — File-Based Update Runner Service & Super-Admin Routes (Un
     const result = await readRunnerState(env);
     expect(result).toEqual({
       ...staleStatus,
+      step: null,
+      stepIndex: null,
+      stepsTotal: null,
+      lastDurationSeconds: null,
       available: true,
       state: 'idle',
       message: 'The previous update did not finish.',
     });
+  });
+
+  it('readRunnerState returns live progress fields (startedAt, step, stepIndex, stepsTotal, lastDurationSeconds) and surfaces queued request.json as pending', async () => {
+    const env = createUnitEnv({ UPDATE_RUNNER_DIR: tempDir });
+    const startedAt = new Date(Date.now() - 15_000).toISOString();
+    const updatedAt = new Date().toISOString();
+
+    const runningPayload = {
+      state: 'running',
+      message: 'building',
+      requestedBy: 'admin-1',
+      previousSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      targetSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      version: null,
+      startedAt,
+      finishedAt: null,
+      updatedAt,
+      step: 'building',
+      stepIndex: 2,
+      stepsTotal: 4,
+      lastDurationSeconds: 98,
+      logTail: ['Building images...'],
+    };
+    await fs.writeFile(path.join(tempDir, 'status.json'), JSON.stringify(runningPayload), 'utf8');
+
+    const activeState = await readRunnerState(env);
+    expect(activeState).toEqual({
+      ...runningPayload,
+      available: true,
+    });
+
+    // When a previous run succeeded and a newer request.json is queued, state is 'pending' with lastDurationSeconds preserved
+    const finishedPayload = {
+      ...runningPayload,
+      state: 'success',
+      step: 'done',
+      stepIndex: 4,
+      updatedAt: new Date(Date.now() - 60_000).toISOString(),
+      finishedAt: new Date(Date.now() - 60_000).toISOString(),
+      lastDurationSeconds: 98,
+    };
+    await fs.writeFile(path.join(tempDir, 'status.json'), JSON.stringify(finishedPayload), 'utf8');
+
+    const requested = await requestUpdate(env, {
+      requestedBy: 'admin-1',
+      targetSha: 'cccccccccccccccccccccccccccccccccccccccc',
+    });
+    expect(requested.ok).toBe(true);
+
+    const pendingState = await readRunnerState(env);
+    expect(pendingState).toMatchObject({
+      state: 'pending',
+      available: true,
+      step: 'fetching',
+      stepIndex: 0,
+      stepsTotal: 4,
+      lastDurationSeconds: 98,
+      targetSha: 'cccccccccccccccccccccccccccccccccccccccc',
+    });
+    expect(pendingState.startedAt).toBeTruthy();
   });
 
   it('POST /api/v1/system/update/apply enforces auth (401), super-admin (403), accepts super-admin (202), rejects concurrent running (409), and returns 503 when runner dir is missing', async () => {

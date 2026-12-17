@@ -4,7 +4,13 @@ import path from 'node:path';
 import { z } from 'zod';
 import type { AppEnv } from '../../config/env.js';
 
-export type UpdateRunnerStateValue = 'idle' | 'running' | 'success' | 'failed' | 'rolled_back';
+export type UpdateRunnerStateValue =
+  | 'idle'
+  | 'pending'
+  | 'running'
+  | 'success'
+  | 'failed'
+  | 'rolled_back';
 
 export interface RunnerStateDto {
   state: UpdateRunnerStateValue;
@@ -18,6 +24,10 @@ export interface RunnerStateDto {
   startedAt: string | null;
   finishedAt: string | null;
   updatedAt: string | null;
+  step: string | null;
+  stepIndex: number | null;
+  stepsTotal: number | null;
+  lastDurationSeconds: number | null;
   logTail: string[];
 }
 
@@ -46,7 +56,7 @@ const REQUEST_FILENAME = 'request.json';
 const REQUEST_TMP_FILENAME = 'request.json.tmp';
 
 const runnerStatusFileSchema = z.object({
-  state: z.enum(['idle', 'running', 'success', 'failed', 'rolled_back']),
+  state: z.enum(['idle', 'pending', 'running', 'success', 'failed', 'rolled_back']),
   message: z.string().nullable().optional().default(null),
   requestedBy: z.string().nullable().optional().default(null),
   previousSha: z.string().nullable().optional().default(null),
@@ -55,7 +65,17 @@ const runnerStatusFileSchema = z.object({
   startedAt: z.string().nullable().optional().default(null),
   finishedAt: z.string().nullable().optional().default(null),
   updatedAt: z.string().nullable().optional().default(null),
+  step: z.string().nullable().optional().default(null),
+  stepIndex: z.number().int().min(0).nullable().optional().default(null),
+  stepsTotal: z.number().int().min(1).nullable().optional().default(null),
+  lastDurationSeconds: z.number().min(0).nullable().optional().default(null),
   logTail: z.array(z.string()).optional().default([]),
+});
+
+const pendingRequestFileSchema = z.object({
+  targetSha: z.string().nullable().optional().default(null),
+  requestedBy: z.string().nullable().optional().default(null),
+  requestedAt: z.string().nullable().optional().default(null),
 });
 
 function buildUnavailableState(): RunnerStateDto {
@@ -71,6 +91,10 @@ function buildUnavailableState(): RunnerStateDto {
     startedAt: null,
     finishedAt: null,
     updatedAt: null,
+    step: null,
+    stepIndex: null,
+    stepsTotal: null,
+    lastDurationSeconds: null,
     logTail: [],
   };
 }
@@ -87,6 +111,10 @@ function buildIdleAvailableState(): RunnerStateDto {
     startedAt: null,
     finishedAt: null,
     updatedAt: null,
+    step: null,
+    stepIndex: null,
+    stepsTotal: null,
+    lastDurationSeconds: null,
     logTail: [],
   };
 }
@@ -123,19 +151,46 @@ function isErrnoCode(err: unknown, code: string): boolean {
   );
 }
 
-function isFreshRunningState(state: RunnerStateDto, staleMinutes: number): boolean {
-  if (state.state !== 'running') {
+function isTimestampWithinStaleWindow(timestamp: string | null, staleMinutes: number): boolean {
+  if (!timestamp) {
     return false;
   }
-  if (!state.updatedAt) {
-    return false;
-  }
-  const updatedAtMs = Date.parse(state.updatedAt);
-  if (Number.isNaN(updatedAtMs)) {
+  const timestampMs = Date.parse(timestamp);
+  if (Number.isNaN(timestampMs)) {
     return false;
   }
   const staleWindowMs = staleMinutes * 60 * 1000;
-  return Date.now() - updatedAtMs < staleWindowMs;
+  return Date.now() - timestampMs < staleWindowMs;
+}
+
+function isFreshRunningState(state: RunnerStateDto, staleMinutes: number): boolean {
+  if (state.state !== 'running' && state.state !== 'pending') {
+    return false;
+  }
+  return isTimestampWithinStaleWindow(state.updatedAt, staleMinutes);
+}
+
+async function readPendingRequestFile(
+  runnerDir: string,
+  staleMinutes: number
+): Promise<z.infer<typeof pendingRequestFileSchema> | null> {
+  const requestPath = resolveContainedPath(runnerDir, REQUEST_FILENAME);
+  if (!requestPath) {
+    return null;
+  }
+  try {
+    const raw = await fs.readFile(requestPath, 'utf8');
+    const parsed = pendingRequestFileSchema.safeParse(JSON.parse(raw) as unknown);
+    if (!parsed.success) {
+      return null;
+    }
+    if (!isTimestampWithinStaleWindow(parsed.data.requestedAt, staleMinutes)) {
+      return null;
+    }
+    return parsed.data;
+  } catch {
+    return null;
+  }
 }
 
 export async function readRunnerState(
@@ -152,37 +207,75 @@ export async function readRunnerState(
     return buildUnavailableState();
   }
 
-  let rawContent: string;
-  try {
-    rawContent = await fs.readFile(statusPath, 'utf8');
-  } catch (err) {
-    if (isErrnoCode(err, 'ENOENT')) {
-      return buildIdleAvailableState();
-    }
-    return buildUnavailableState();
-  }
+  let statusState: RunnerStateDto | null = null;
+  let statusMissing = false;
 
   try {
+    const rawContent = await fs.readFile(statusPath, 'utf8');
     const parsedJson = JSON.parse(rawContent) as unknown;
     const validated = runnerStatusFileSchema.safeParse(parsedJson);
     if (!validated.success) {
       return buildUnavailableState();
     }
-    const state: RunnerStateDto = {
+    statusState = {
       ...validated.data,
       available: true,
     };
-    if (state.state === 'running' && !isFreshRunningState(state, env.UPDATE_RUNNER_STALE_MINUTES)) {
-      return {
-        ...state,
+    if (
+      (statusState.state === 'running' || statusState.state === 'pending') &&
+      !isFreshRunningState(statusState, env.UPDATE_RUNNER_STALE_MINUTES)
+    ) {
+      statusState = {
+        ...statusState,
         state: 'idle',
         message: 'The previous update did not finish.',
       };
     }
-    return state;
-  } catch {
-    return buildUnavailableState();
+  } catch (err) {
+    if (isErrnoCode(err, 'ENOENT')) {
+      statusMissing = true;
+    } else {
+      return buildUnavailableState();
+    }
   }
+
+  // If request.json exists and is fresher than status.json (not yet picked up by self-update.sh),
+  // surface 'pending' so UI polling stays active instead of seeing the previous run's terminal state.
+  const pendingReq = await readPendingRequestFile(runnerDir, env.UPDATE_RUNNER_STALE_MINUTES);
+  if (pendingReq) {
+    const reqMs = pendingReq.requestedAt ? Date.parse(pendingReq.requestedAt) : Number.NaN;
+    const statusMs = statusState?.updatedAt ? Date.parse(statusState.updatedAt) : Number.NaN;
+    const statusIsFreshRunning =
+      statusState !== null &&
+      statusState.state === 'running' &&
+      isFreshRunningState(statusState, env.UPDATE_RUNNER_STALE_MINUTES);
+    const requestIsNewerThanStatus =
+      statusMissing ||
+      (!statusIsFreshRunning &&
+        (Number.isNaN(statusMs) || (!Number.isNaN(reqMs) && reqMs >= statusMs)));
+
+    if (requestIsNewerThanStatus) {
+      return {
+        state: 'pending',
+        available: true,
+        message: null,
+        requestedBy: pendingReq.requestedBy,
+        previousSha: statusState?.previousSha ?? null,
+        targetSha: pendingReq.targetSha,
+        version: null,
+        startedAt: pendingReq.requestedAt,
+        finishedAt: null,
+        updatedAt: pendingReq.requestedAt,
+        step: 'fetching',
+        stepIndex: 0,
+        stepsTotal: 4,
+        lastDurationSeconds: statusState?.lastDurationSeconds ?? null,
+        logTail: [],
+      };
+    }
+  }
+
+  return statusState ?? buildIdleAvailableState();
 }
 
 export async function requestUpdate(

@@ -50,7 +50,13 @@ export interface UpdateStatusDto {
   cached: boolean;
 }
 
-export type UpdateRunnerStateValue = 'idle' | 'running' | 'success' | 'failed' | 'rolled_back';
+export type UpdateRunnerStateValue =
+  | 'idle'
+  | 'pending'
+  | 'running'
+  | 'success'
+  | 'failed'
+  | 'rolled_back';
 
 export interface RunnerStateDto {
   state: UpdateRunnerStateValue;
@@ -64,6 +70,10 @@ export interface RunnerStateDto {
   startedAt: string | null;
   finishedAt: string | null;
   updatedAt: string | null;
+  step: string | null;
+  stepIndex: number | null;
+  stepsTotal: number | null;
+  lastDurationSeconds: number | null;
   logTail: string[];
 }
 
@@ -73,8 +83,74 @@ interface ApplyUpdateAcceptedDto {
   requestedAt: string;
 }
 
-const POLL_INTERVAL_MS = 3000;
+type PluralBucket = 'zero' | 'one' | 'two' | 'few' | 'many' | 'other';
+
+interface DurationCopy {
+  connector: string;
+  minute: Record<PluralBucket, string>;
+  second: Record<PluralBucket, string>;
+}
+
+const POLL_INTERVAL_MS = 2000;
 const MAX_POLL_DURATION_MS = 30 * 60 * 1000;
+
+function isActiveRunnerState(state: UpdateRunnerStateValue | null | undefined): boolean {
+  return state === 'pending' || state === 'running';
+}
+
+function selectPluralBucket(n: number, locale: 'en' | 'ar'): PluralBucket {
+  try {
+    const rule = new Intl.PluralRules(locale).select(n);
+    if (
+      rule === 'zero' ||
+      rule === 'one' ||
+      rule === 'two' ||
+      rule === 'few' ||
+      rule === 'many' ||
+      rule === 'other'
+    ) {
+      return rule;
+    }
+  } catch {
+    // Fallback handled below
+  }
+  if (n === 0) return 'zero';
+  if (n === 1) return 'one';
+  if (n === 2) return 'two';
+  if (locale === 'ar') {
+    const mod100 = n % 100;
+    if (mod100 >= 3 && mod100 <= 10) return 'few';
+    if (mod100 >= 11 && mod100 <= 99) return 'many';
+  }
+  return 'other';
+}
+
+function formatDurationUnit(
+  n: number,
+  locale: 'en' | 'ar',
+  forms: Record<PluralBucket, string>
+): string {
+  const bucket = selectPluralBucket(n, locale);
+  return forms[bucket].replace('{n}', String(n));
+}
+
+function formatDuration(
+  totalSeconds: number,
+  locale: 'en' | 'ar',
+  durationCopy: DurationCopy
+): string {
+  const safeSeconds = Math.max(0, Math.floor(totalSeconds));
+  const minutes = Math.floor(safeSeconds / 60);
+  const seconds = safeSeconds % 60;
+
+  if (minutes > 0 && seconds > 0) {
+    return `${formatDurationUnit(minutes, locale, durationCopy.minute)}${durationCopy.connector}${formatDurationUnit(seconds, locale, durationCopy.second)}`;
+  }
+  if (minutes > 0) {
+    return formatDurationUnit(minutes, locale, durationCopy.minute);
+  }
+  return formatDurationUnit(seconds, locale, durationCopy.second);
+}
 
 function formatDateTime(iso: string | null | undefined, locale: string): string {
   if (!iso) return '';
@@ -121,6 +197,7 @@ export const UpdateSection: React.FC = () => {
     tone: 'amber' | 'neutral' | 'red';
     message: string;
   } | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
@@ -129,7 +206,7 @@ export const UpdateSection: React.FC = () => {
   const fallbackErrorRef = useRef(copy.unknownBody);
   fallbackErrorRef.current = copy.unknownBody;
 
-  const isRunning = applySubmitting || runnerState?.state === 'running';
+  const isRunning = applySubmitting || isActiveRunnerState(runnerState?.state);
   const isRunnerAvailable = runnerState?.available === true;
 
   const clearPollTimer = useCallback(() => {
@@ -163,7 +240,7 @@ export const UpdateSection: React.FC = () => {
       const response = await apiRequest<{ data: RunnerStateDto }>('/api/v1/system/update/apply');
       if (!mountedRef.current) return null;
       setRunnerState(response.data);
-      if (response.data.available && response.data.state !== 'running') {
+      if (response.data.available && !isActiveRunnerState(response.data.state)) {
         setApplyNotice(null);
       }
       return response.data;
@@ -182,6 +259,10 @@ export const UpdateSection: React.FC = () => {
           startedAt: null,
           finishedAt: null,
           updatedAt: null,
+          step: null,
+          stepIndex: null,
+          stepsTotal: null,
+          lastDurationSeconds: null,
           logTail: [],
         });
       }
@@ -212,9 +293,9 @@ export const UpdateSection: React.FC = () => {
     };
   }, [clearPollTimer, fetchRunnerState, fetchUpdateStatus, isSuperAdmin]);
 
-  // Poll GET /api/v1/system/update/apply every 3s while state === 'running', pausing when hidden and stopping after 30 minutes
+  // Poll GET /api/v1/system/update/apply every 2s while state is pending or running; never poll when idle or terminal
   useEffect(() => {
-    if (!isSuperAdmin || runnerState?.state !== 'running') {
+    if (!isSuperAdmin || !isActiveRunnerState(runnerState?.state)) {
       clearPollTimer();
       pollStartedAtRef.current = null;
       return;
@@ -249,9 +330,12 @@ export const UpdateSection: React.FC = () => {
 
         const next = await fetchRunnerState();
         if (cancelled || !mountedRef.current) return;
-        if (next && next.state !== 'running') {
+        if (next && !isActiveRunnerState(next.state)) {
           setApplyNotice(null);
           pollStartedAtRef.current = null;
+          if (next.state === 'success') {
+            void fetchUpdateStatus();
+          }
           return;
         }
         scheduleNext();
@@ -278,7 +362,21 @@ export const UpdateSection: React.FC = () => {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
     };
-  }, [clearPollTimer, fetchRunnerState, isSuperAdmin, runnerState?.state]);
+  }, [clearPollTimer, fetchRunnerState, fetchUpdateStatus, isSuperAdmin, runnerState?.state]);
+
+  // Update the elapsed timer once per second while an update is pending or running
+  useEffect(() => {
+    if (!isRunning || !runnerState?.startedAt) {
+      return;
+    }
+    setNowMs(Date.now());
+    const intervalId = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [isRunning, runnerState?.startedAt]);
 
   const handleConfirmUpdate = async () => {
     setConfirmOpen(false);
@@ -296,18 +394,24 @@ export const UpdateSection: React.FC = () => {
         }
       );
       if (!mountedRef.current) return;
+      const startedIso = response.data.requestedAt;
       pollStartedAtRef.current = Date.now();
+      setNowMs(Date.now());
       setRunnerState((prev) => ({
-        state: 'running',
+        state: 'pending',
         available: true,
         message: null,
         requestedBy: authUser?.id ?? prev?.requestedBy ?? null,
         previousSha: prev?.previousSha ?? data?.current.commit ?? null,
         targetSha: response.data.targetSha,
         version: null,
-        startedAt: response.data.requestedAt,
+        startedAt: startedIso,
         finishedAt: null,
-        updatedAt: response.data.requestedAt,
+        updatedAt: startedIso,
+        step: 'fetching',
+        stepIndex: 0,
+        stepsTotal: 4,
+        lastDurationSeconds: prev?.lastDurationSeconds ?? null,
         logTail: [],
       }));
     } catch (err) {
@@ -329,6 +433,10 @@ export const UpdateSection: React.FC = () => {
           startedAt: null,
           finishedAt: null,
           updatedAt: null,
+          step: null,
+          stepIndex: null,
+          stepsTotal: null,
+          lastDurationSeconds: prev?.lastDurationSeconds ?? null,
           logTail: [],
         }));
       } else {
@@ -353,6 +461,52 @@ export const UpdateSection: React.FC = () => {
 
   const formattedCheckedAt = data ? formatDateTime(data.checkedAt, locale) : '';
   const visibleLogLines = runnerState?.logTail ? runnerState.logTail.slice(-20) : [];
+
+  const startedAtMs = runnerState?.startedAt ? Date.parse(runnerState.startedAt) : Number.NaN;
+  const elapsedSeconds =
+    isRunning && !Number.isNaN(startedAtMs)
+      ? Math.max(0, Math.floor((nowMs - startedAtMs) / 1000))
+      : null;
+  const formattedElapsed =
+    elapsedSeconds !== null ? formatDuration(elapsedSeconds, locale, copy.duration) : null;
+  const formattedLastDuration =
+    runnerState?.lastDurationSeconds !== null && runnerState?.lastDurationSeconds !== undefined
+      ? copy.lastUpdateTook.replace(
+          '{duration}',
+          formatDuration(runnerState.lastDurationSeconds, locale, copy.duration)
+        )
+      : null;
+
+  const stepsTotal = runnerState?.stepsTotal ?? 4;
+  const currentStepIndex = runnerState?.stepIndex ?? (runnerState?.state === 'running' ? 1 : 0);
+  const currentStepLabel = (() => {
+    if (runnerState?.state === 'pending' && currentStepIndex === 0) {
+      return copy.stepPending;
+    }
+    switch (runnerState?.step) {
+      case 'fetching':
+        return copy.stepFetching;
+      case 'building':
+        return copy.stepBuilding;
+      case 'restarting':
+        return copy.stepRestarting;
+      case 'done':
+        return copy.stepDone;
+      default:
+        if (currentStepIndex === 1) return copy.stepFetching;
+        if (currentStepIndex === 2) return copy.stepBuilding;
+        if (currentStepIndex === 3) return copy.stepRestarting;
+        if (currentStepIndex >= 4) return copy.stepDone;
+        return copy.running;
+    }
+  })();
+
+  const stepItems = [
+    { index: 1, key: 'fetching', label: copy.stepFetching },
+    { index: 2, key: 'building', label: copy.stepBuilding },
+    { index: 3, key: 'restarting', label: copy.stepRestarting },
+    { index: 4, key: 'done', label: copy.stepDone },
+  ];
 
   return (
     <section className="rounded-2xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#141418] p-6 space-y-5">
@@ -540,9 +694,65 @@ export const UpdateSection: React.FC = () => {
           )}
 
           {isRunning && (
-            <div className="flex items-center gap-2.5 rounded-xl border border-[#8B5CF6]/30 bg-[#8B5CF6]/10 px-4 py-3 text-sm font-medium text-[#6D28D9] dark:text-[#C4B5FD]">
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-              <span>{copy.running}</span>
+            <div className="rounded-xl border border-[#8B5CF6]/30 bg-[#8B5CF6]/10 p-4 space-y-3 text-[#6D28D9] dark:text-[#C4B5FD]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 text-sm font-medium">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                  <span>{currentStepLabel}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 text-xs font-medium tabular-nums">
+                  {currentStepIndex > 0 && (
+                    <span>
+                      {copy.stepCounter
+                        .replace('{current}', String(Math.min(currentStepIndex, stepsTotal)))
+                        .replace('{total}', String(stepsTotal))}
+                    </span>
+                  )}
+                  {formattedElapsed && (
+                    <span className="inline-flex items-center gap-1 rounded-lg border border-[#8B5CF6]/30 bg-white/60 dark:bg-black/20 px-2 py-0.5 font-mono">
+                      <Clock className="h-3 w-3" />
+                      <span>
+                        {copy.elapsed}: {formattedElapsed}
+                      </span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-4 gap-1.5" aria-hidden="true">
+                {stepItems.map((item) => {
+                  const isCompleted = currentStepIndex > item.index;
+                  const isCurrent = currentStepIndex === item.index;
+                  return (
+                    <div key={item.key} className="space-y-1">
+                      <div
+                        className={`h-1.5 rounded-full transition-colors ${
+                          isCompleted
+                            ? 'bg-[#8B5CF6]'
+                            : isCurrent
+                              ? 'bg-[#8B5CF6] animate-pulse'
+                              : 'bg-[#8B5CF6]/20'
+                        }`}
+                      />
+                      <div
+                        className={`truncate text-[11px] ${
+                          isCurrent || isCompleted
+                            ? 'font-medium text-[#6D28D9] dark:text-[#DDD6FE]'
+                            : 'text-[#6D28D9]/60 dark:text-[#C4B5FD]/60'
+                        }`}
+                      >
+                        {item.index}. {item.label}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {formattedLastDuration && (
+                <div className="text-xs text-[#6D28D9]/80 dark:text-[#C4B5FD]/80">
+                  {formattedLastDuration}
+                </div>
+              )}
             </div>
           )}
 
@@ -554,6 +764,11 @@ export const UpdateSection: React.FC = () => {
                   <p className="font-semibold font-mono">{runnerState.version}</p>
                 )}
                 <p>{copy.reloadHint}</p>
+                {formattedLastDuration && (
+                  <p className="text-xs text-emerald-700/80 dark:text-emerald-300/80">
+                    {formattedLastDuration}
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -581,6 +796,13 @@ export const UpdateSection: React.FC = () => {
                   </pre>
                 </div>
               )}
+            </div>
+          )}
+
+          {!isRunning && runnerState?.state !== 'success' && formattedLastDuration && (
+            <div className="flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+              <Clock className="h-3.5 w-3.5" />
+              <span>{formattedLastDuration}</span>
             </div>
           )}
         </div>

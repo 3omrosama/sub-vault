@@ -113,6 +113,7 @@ export function createSystemRouter(db: SubVaultDb, env: AppEnv): Router {
   router.get('/update/apply', requireAuth, requireSuperAdmin, async (_req, res, next) => {
     try {
       const runnerState = await readRunnerState(env);
+      res.setHeader('Cache-Control', 'no-store');
       res.status(200).json({ data: runnerState });
     } catch (err) {
       next(err);
