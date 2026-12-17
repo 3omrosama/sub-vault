@@ -1,8 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import type { AppEnv } from '../../config/env.js';
-import type { SubVaultDb } from '../../db/index.js';
+import { withPlatformAuditTx, type SubVaultDb } from '../../db/index.js';
 import { createRequireAuth, createRequireSuperAdmin } from '../../middleware/auth.js';
+import { extractRequestMeta, writeAuditLog } from '../../shared/audit.js';
 import { AppError, conflict } from '../../shared/errors.js';
 import { createLogger } from '../../shared/logger.js';
 import { buildUnknownUpdateStatus, getSystemUpdateStatus } from './system.service.js';
@@ -78,6 +79,24 @@ export function createSystemRouter(db: SubVaultDb, env: AppEnv): Router {
         );
         return;
       }
+
+      const meta = extractRequestMeta(req);
+      await withPlatformAuditTx(db, async (tx) => {
+        await writeAuditLog(tx, {
+          workspaceId: null,
+          auditScope: 'platform',
+          actorUserId: userId,
+          action: 'system.update_requested',
+          entityType: 'system_update',
+          afterState: {
+            targetSha: result.data.targetSha,
+            requestedAt: result.data.requestedAt,
+          },
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          requestId: meta.requestId,
+        });
+      });
 
       res.status(202).json({
         data: {

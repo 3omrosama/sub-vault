@@ -163,6 +163,9 @@ export const UpdateSection: React.FC = () => {
       const response = await apiRequest<{ data: RunnerStateDto }>('/api/v1/system/update/apply');
       if (!mountedRef.current) return null;
       setRunnerState(response.data);
+      if (response.data.available && response.data.state !== 'running') {
+        setApplyNotice(null);
+      }
       return response.data;
     } catch (err) {
       if (!mountedRef.current) return null;
@@ -247,6 +250,7 @@ export const UpdateSection: React.FC = () => {
         const next = await fetchRunnerState();
         if (cancelled || !mountedRef.current) return;
         if (next && next.state !== 'running') {
+          setApplyNotice(null);
           pollStartedAtRef.current = null;
           return;
         }

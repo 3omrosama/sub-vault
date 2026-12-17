@@ -85,12 +85,16 @@ SubVault bakes two build-time arguments into the `subvault-api` container image:
 - `UPDATE_CHECK_BRANCH` (default `main`): target branch to compare against.
 - `UPDATE_CHECK_TTL_SECONDS` (default `300`): in-memory cache TTL in seconds for successful (`status: 'ok'`) update checks. Failed checks are never cached.
 - `UPDATE_CHECK_TIMEOUT_MS` (default `4000`): timeout in milliseconds for GitHub API requests.
+- `UPDATE_RUNNER_DIR` (default `/var/lib/subvault-update`): Shared directory where the API writes `request.json` and reads `status.json` produced by the host-side update runner.
+- `UPDATE_RUNNER_POLL_MS` (default `3000`): Interval in milliseconds between status polls while a host-side update is running.
+- `UPDATE_RUNNER_STALE_MINUTES` (default `30`): Minutes after which a `running` state in `status.json` with no newer `updatedAt` timestamp is treated as stale and reported as `idle`.
 
-### Endpoint
+### Endpoints
 
 - `GET /api/v1/system/update` — requires an authenticated user session (`401` without one). Compares the running `APP_GIT_SHA` against GitHub and reports available upstream commits in **Settings → System Updates**.
+- `POST /api/v1/system/update/apply` and `GET /api/v1/system/update/apply` — triggers a host-side update by writing `request.json` into `UPDATE_RUNNER_DIR` and polls `status.json` for progress. Both endpoints require a **super administrator whose account is email-verified**; an unverified super administrator receives a `403` response.
 
-> **Phase 1 note:** The update check is read-only. It only queries GitHub and displays available changes; nothing pulls, builds, or restarts containers automatically in phase 1.
+> **Security note:** The API never touches a Docker socket, runs privileged containers, or executes shell commands; it only reads and writes JSON handoff files in `UPDATE_RUNNER_DIR` for the external host-side runner.
 
 ### Publishing a new version on the server
 

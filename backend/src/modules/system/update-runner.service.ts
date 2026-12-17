@@ -139,7 +139,7 @@ function isFreshRunningState(state: RunnerStateDto, staleMinutes: number): boole
 }
 
 export async function readRunnerState(
-  env: Pick<AppEnv, 'UPDATE_RUNNER_DIR'>
+  env: Pick<AppEnv, 'UPDATE_RUNNER_DIR' | 'UPDATE_RUNNER_STALE_MINUTES'>
 ): Promise<RunnerStateDto> {
   const runnerDir = path.resolve(env.UPDATE_RUNNER_DIR);
   const dirReady = await isRunnerDirReady(runnerDir);
@@ -168,10 +168,18 @@ export async function readRunnerState(
     if (!validated.success) {
       return buildUnavailableState();
     }
-    return {
+    const state: RunnerStateDto = {
       ...validated.data,
       available: true,
     };
+    if (state.state === 'running' && !isFreshRunningState(state, env.UPDATE_RUNNER_STALE_MINUTES)) {
+      return {
+        ...state,
+        state: 'idle',
+        message: 'The previous update did not finish.',
+      };
+    }
+    return state;
   } catch {
     return buildUnavailableState();
   }

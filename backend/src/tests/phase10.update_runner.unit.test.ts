@@ -44,8 +44,19 @@ interface MockSessionUser {
   activeWorkspaceId: string | null;
 }
 
-function makeFakeDbRuntime(sessionRow: MockSessionUser | null): DbRuntime {
+function makeFakeDbRuntime(
+  sessionRow: MockSessionUser | null,
+  auditInserts: Array<Record<string, unknown>> = []
+): DbRuntime {
   const rows = sessionRow ? [sessionRow] : [];
+  const fakeTx = {
+    execute: async () => undefined,
+    insert: () => ({
+      values: async (val: Record<string, unknown>) => {
+        auditInserts.push(val);
+      },
+    }),
+  };
   const fakeDb = {
     select: () => ({
       from: () => ({
@@ -56,6 +67,7 @@ function makeFakeDbRuntime(sessionRow: MockSessionUser | null): DbRuntime {
         }),
       }),
     }),
+    transaction: async <T>(fn: (tx: typeof fakeTx) => Promise<T>): Promise<T> => fn(fakeTx),
   };
   return {
     pool: { query: async () => ({ rows: [{ ok: 1 }] }) },
@@ -179,6 +191,35 @@ describe('Phase 10 — File-Based Update Runner Service & Super-Admin Routes (Un
     });
   });
 
+  it('readRunnerState reads a stale running status.json (updatedAt older than UPDATE_RUNNER_STALE_MINUTES) back as idle', async () => {
+    const env = createUnitEnv({
+      UPDATE_RUNNER_DIR: tempDir,
+      UPDATE_RUNNER_STALE_MINUTES: '30',
+    });
+    const staleUpdatedAt = new Date(Date.now() - 45 * 60 * 1000).toISOString();
+    const staleStatus = {
+      state: 'running',
+      message: 'Rebuilding subvault-api',
+      requestedBy: 'admin-1',
+      previousSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      targetSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      version: null,
+      startedAt: staleUpdatedAt,
+      finishedAt: null,
+      updatedAt: staleUpdatedAt,
+      logTail: ['Building image...'],
+    };
+    await fs.writeFile(path.join(tempDir, 'status.json'), JSON.stringify(staleStatus), 'utf8');
+
+    const result = await readRunnerState(env);
+    expect(result).toEqual({
+      ...staleStatus,
+      available: true,
+      state: 'idle',
+      message: 'The previous update did not finish.',
+    });
+  });
+
   it('POST /api/v1/system/update/apply enforces auth (401), super-admin (403), accepts super-admin (202), rejects concurrent running (409), and returns 503 when runner dir is missing', async () => {
     const env = createUnitEnv({ UPDATE_RUNNER_DIR: tempDir });
 
@@ -228,7 +269,8 @@ describe('Phase 10 — File-Based Update Runner Service & Super-Admin Routes (Un
     expect(await fs.readdir(tempDir)).toEqual([]);
 
     // 3. Super admin with invalid targetSha -> 400 and nothing written to disk
-    const adminApp = createApp({ env, dbRuntime: makeFakeDbRuntime(superAdminUser) });
+    const auditInserts: Array<Record<string, unknown>> = [];
+    const adminApp = createApp({ env, dbRuntime: makeFakeDbRuntime(superAdminUser, auditInserts) });
     const adminToken = signAccessToken(
       { sub: superAdminUser.userId, sid: superAdminUser.sessionId },
       env
@@ -239,19 +281,34 @@ describe('Phase 10 — File-Based Update Runner Service & Super-Admin Routes (Un
       .send({ targetSha: 'not-a-valid-40-char-sha' });
     expect(badBodyRes.status).toBe(400);
     expect(await fs.readdir(tempDir)).toEqual([]);
+    expect(auditInserts).toHaveLength(0);
 
-    // 4. Super admin valid request -> 202 and request.json written
+    // 4. Super admin valid request -> 202, request.json written, and platform audit log recorded
+    const targetSha = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
     const okRes = await request(adminApp)
       .post('/api/v1/system/update/apply')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({});
+      .send({ targetSha });
     expect(okRes.status).toBe(202);
     expect(okRes.body.data).toMatchObject({
       state: 'running',
-      targetSha: null,
+      targetSha,
     });
     expect(typeof okRes.body.data.requestedAt).toBe('string');
     expect(await fs.readdir(tempDir)).toContain('request.json');
+    expect(auditInserts).toHaveLength(1);
+    expect(auditInserts[0]).toMatchObject({
+      workspaceId: null,
+      auditScope: 'platform',
+      actorUserId: superAdminUser.userId,
+      action: 'system.update_requested',
+      entityType: 'system_update',
+      afterState: {
+        targetSha,
+        requestedAt: okRes.body.data.requestedAt,
+      },
+    });
+    expect(JSON.stringify(auditInserts[0])).not.toContain('logTail');
 
     // 5. While status.json marks the run as running, second POST -> 409 UPDATE_ALREADY_RUNNING
     await fs.writeFile(
