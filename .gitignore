@@ -10,3 +10,4 @@ coverage/
 !.env.dev.example
 secrets/
 backups/
+.update/

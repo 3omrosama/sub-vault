@@ -1,0 +1,6 @@
+services:
+  subvault-api:
+    environment:
+      UPDATE_RUNNER_DIR: /var/lib/subvault-update
+    volumes:
+      - ./.update:/var/lib/subvault-update
