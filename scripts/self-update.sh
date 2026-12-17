@@ -11,6 +11,7 @@ HEARTBEAT_INTERVAL="${SUBVAULT_HEARTBEAT_INTERVAL:-45}"
 REQUEST="$STATE_DIR/request.json"
 STATUS="$STATE_DIR/status.json"
 LOG="$STATE_DIR/update.log"
+HEARTBEAT_STOP_FLAG="$STATE_DIR/heartbeat.stop"
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LOG"; }
 STARTED_AT=""
 START_EPOCH=0
@@ -24,13 +25,24 @@ REQUESTED_BY=""
 VERSION=""
 HEARTBEAT_PID=""
 stop_heartbeat() {
+  : >"$HEARTBEAT_STOP_FLAG" 2>/dev/null || true
   if [ -n "$HEARTBEAT_PID" ]; then
-    kill "$HEARTBEAT_PID" 2>/dev/null || true
+    kill -TERM -- "-$HEARTBEAT_PID" 2>/dev/null || kill -TERM "$HEARTBEAT_PID" 2>/dev/null || true
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 -- "-$HEARTBEAT_PID" 2>/dev/null || break
+      sleep 0.05
+    done
+    kill -KILL -- "-$HEARTBEAT_PID" 2>/dev/null || kill -KILL "$HEARTBEAT_PID" 2>/dev/null || true
     wait "$HEARTBEAT_PID" 2>/dev/null || true
     HEARTBEAT_PID=""
   fi
 }
-trap stop_heartbeat EXIT INT TERM
+cleanup_on_exit() {
+  stop_heartbeat
+  rm -f "$HEARTBEAT_STOP_FLAG"
+}
+trap cleanup_on_exit EXIT INT TERM
 read_last_duration() {
   python3 - "$STATUS" <<'PY'
 import json, sys
@@ -70,6 +82,9 @@ write_status() {
   python3 - "$STATUS" "$1" "$2" "${3:-{}}" <<'PY'
 import json, os, sys, datetime
 path, state, message, extra = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+stop_flag = os.environ.get("STATUS_HEARTBEAT_STOP_FLAG", "")
+if stop_flag and os.path.exists(stop_flag):
+    sys.exit(0)
 try:
     data = json.loads(extra)
     if not isinstance(data, dict):
@@ -117,19 +132,43 @@ tmp = f"{path}.{os.getpid()}.tmp"
 with open(tmp, "w", encoding="utf-8") as fh:
     json.dump(data, fh, indent=2)
 os.chmod(tmp, 0o664)
+if stop_flag and os.path.exists(stop_flag):
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    sys.exit(0)
 os.replace(tmp, path)
 PY
 }
 start_heartbeat() {
   local hb_msg="$1"
   stop_heartbeat
-  (
-    exec 9>&-
-    while true; do
-      sleep "$HEARTBEAT_INTERVAL"
-      write_status running "$hb_msg"
+  rm -f "$HEARTBEAT_STOP_FLAG"
+  export -f write_status
+  STATUS="$STATUS" \
+  HEARTBEAT_INTERVAL="$HEARTBEAT_INTERVAL" \
+  HEARTBEAT_STOP_FLAG="$HEARTBEAT_STOP_FLAG" \
+  STARTED_AT="$STARTED_AT" \
+  CURRENT_STEP="$CURRENT_STEP" \
+  CURRENT_STEP_INDEX="$CURRENT_STEP_INDEX" \
+  STEPS_TOTAL="$STEPS_TOTAL" \
+  LAST_DURATION_SECONDS="$LAST_DURATION_SECONDS" \
+  REQUESTED_BY="$REQUESTED_BY" \
+  PREVIOUS="$PREVIOUS" \
+  TARGET="$TARGET" \
+  VERSION="$VERSION" \
+  HB_MSG="$hb_msg" \
+  setsid bash -c '
+    exec 9>&- 2>/dev/null || true
+    while [ ! -f "$HEARTBEAT_STOP_FLAG" ]; do
+      sleep "$HEARTBEAT_INTERVAL" &
+      sleep_pid=$!
+      wait "$sleep_pid" || break
+      [ -f "$HEARTBEAT_STOP_FLAG" ] && exit 0
+      STATUS_HEARTBEAT_STOP_FLAG="$HEARTBEAT_STOP_FLAG" write_status running "$HB_MSG"
     done
-  ) &
+  ' </dev/null >/dev/null 2>&1 &
   HEARTBEAT_PID=$!
 }
 [ -d "$STATE_DIR" ] || { echo "state dir missing: $STATE_DIR" >&2; exit 1; }

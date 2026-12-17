@@ -249,6 +249,9 @@ export const UpdateSection: React.FC = () => {
       const response = await apiRequest<{ data: RunnerStateDto }>('/api/v1/system/update/apply');
       if (!mountedRef.current) return null;
       setRunnerState(response.data);
+      if (response.data.state === 'skipped') {
+        setNowMs(Date.now());
+      }
       if (
         response.data.available &&
         !isActiveRunnerState(response.data.state) &&
@@ -374,9 +377,24 @@ export const UpdateSection: React.FC = () => {
     };
   }, [clearPollTimer, copy.takingLonger, fetchRunnerState, fetchUpdateStatus, isSuperAdmin, runnerState?.state]);
 
-  // Update the elapsed timer once per second while an update is pending or running
+  const skippedCooldownRemainingSec = (() => {
+    if (runnerState?.state !== 'skipped') return null;
+    const remainingAtSkipSec = parseCooldownRemainingSeconds(runnerState.message);
+    const finishedAtMs = runnerState.finishedAt ? Date.parse(runnerState.finishedAt) : Number.NaN;
+    if (remainingAtSkipSec === null || Number.isNaN(finishedAtMs)) {
+      return null;
+    }
+    const liveRemainingSec = Math.ceil(
+      (finishedAtMs + remainingAtSkipSec * 1000 - nowMs) / 1000
+    );
+    return liveRemainingSec > 0 ? liveRemainingSec : null;
+  })();
+
+  // Update the elapsed timer (or active skipped cooldown countdown) once per second with zero network requests
   useEffect(() => {
-    if (!isRunning || !runnerState?.startedAt) {
+    const shouldTickElapsed = isRunning && Boolean(runnerState?.startedAt);
+    const shouldTickCooldown = skippedCooldownRemainingSec !== null;
+    if (!shouldTickElapsed && !shouldTickCooldown) {
       return;
     }
     setNowMs(Date.now());
@@ -386,7 +404,7 @@ export const UpdateSection: React.FC = () => {
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [isRunning, runnerState?.startedAt]);
+  }, [isRunning, runnerState?.startedAt, skippedCooldownRemainingSec !== null]);
 
   const handleConfirmUpdate = async () => {
     setConfirmOpen(false);
@@ -543,14 +561,13 @@ export const UpdateSection: React.FC = () => {
 
   const skippedMessage = (() => {
     if (runnerState?.state !== 'skipped') return null;
-    const remainingSec = parseCooldownRemainingSeconds(runnerState.message);
-    if (remainingSec !== null) {
+    if (skippedCooldownRemainingSec !== null) {
       return copy.skippedCooldown.replace(
         '{remaining}',
-        formatDuration(remainingSec, locale, copy.duration)
+        formatDuration(skippedCooldownRemainingSec, locale, copy.duration)
       );
     }
-    return runnerState.message || copy.skipped;
+    return copy.skipped;
   })();
 
   return (
@@ -825,6 +842,16 @@ export const UpdateSection: React.FC = () => {
             <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-300">
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
               <span>{skippedMessage}</span>
+            </div>
+          )}
+
+          {!isRunning && !applyNotice && runnerState?.state === 'idle' && runnerState.message && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-300">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-medium">{runnerState.message}</p>
+                <p className="text-xs opacity-90">{copy.takingLonger}</p>
+              </div>
             </div>
           )}
 
