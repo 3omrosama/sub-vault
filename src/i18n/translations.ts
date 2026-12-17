@@ -370,6 +370,18 @@ export const TRANSLATIONS = {
         updateNow: 'Update now',
         notWired:
           'The update button is not wired yet. It arrives in phase 2; until then updates are applied on the server.',
+        confirmTitle: 'Run the update now?',
+        confirmBody:
+          'The server will pull the latest commit, rebuild its images, run migrations and restart. The app will be unavailable for a few minutes.',
+        confirmAction: 'Update now',
+        running: 'Updating…',
+        reloadHint: 'Update finished. Reload the page.',
+        rolledBack:
+          'The new version did not come up healthy, so the previous one was restored.',
+        failed: 'The update failed. The log is below.',
+        alreadyRunning: 'An update is already running.',
+        runnerUnavailable: 'The update runner is not installed on this server.',
+        logTitle: 'Last log lines',
       },
     },
     profile: {
@@ -859,6 +871,17 @@ export const TRANSLATIONS = {
         updateNow: 'تحديث الآن',
         notWired:
           'زر التحديث لسه مش موصول. هيتفعّل في المرحلة التانية، ولحد ساعتها التحديث بيتم على السيرفر.',
+        confirmTitle: 'تشغيل التحديث دلوقتي؟',
+        confirmBody:
+          'السيرفر هيسحب آخر commit، ويعيد بناء الصور، ويشغّل الـmigrations، ويعيد التشغيل. التطبيق هيتوقف كام دقيقة.',
+        confirmAction: 'تحديث الآن',
+        running: 'بيتحدّث…',
+        reloadHint: 'التحديث خلص. اعمل تحديث للصفحة.',
+        rolledBack: 'النسخة الجديدة مجابتش health، فرجعنا للنسخة اللي قبلها.',
+        failed: 'التحديث فشل. اللوج تحت.',
+        alreadyRunning: 'فيه تحديث شغّال بالفعل.',
+        runnerUnavailable: 'أداة التحديث مش متثبتة على السيرفر ده.',
+        logTitle: 'آخر سطور اللوج',
       },
     },
     profile: {

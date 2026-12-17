@@ -263,6 +263,9 @@ const envSchema = z
       .default('main'),
     UPDATE_CHECK_TTL_SECONDS: z.coerce.number().int().min(0).default(300),
     UPDATE_CHECK_TIMEOUT_MS: z.coerce.number().int().min(1).default(4000),
+    UPDATE_RUNNER_DIR: z.string().trim().min(1).default('/var/lib/subvault-update'),
+    UPDATE_RUNNER_POLL_MS: z.coerce.number().int().min(100).default(3000),
+    UPDATE_RUNNER_STALE_MINUTES: z.coerce.number().int().min(1).default(30),
     LOG_LEVEL: z
       .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
       .default('info'),
@@ -466,6 +469,9 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
   const updateCheckBranch = source.UPDATE_CHECK_BRANCH?.trim() || undefined;
   const updateCheckTtlSeconds = source.UPDATE_CHECK_TTL_SECONDS?.trim() || undefined;
   const updateCheckTimeoutMs = source.UPDATE_CHECK_TIMEOUT_MS?.trim() || undefined;
+  const updateRunnerDir = source.UPDATE_RUNNER_DIR?.trim() || undefined;
+  const updateRunnerPollMs = source.UPDATE_RUNNER_POLL_MS?.trim() || undefined;
+  const updateRunnerStaleMinutes = source.UPDATE_RUNNER_STALE_MINUTES?.trim() || undefined;
 
   const parsed = envSchema.safeParse({
     ...source,
@@ -499,6 +505,9 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     UPDATE_CHECK_BRANCH: updateCheckBranch,
     UPDATE_CHECK_TTL_SECONDS: updateCheckTtlSeconds,
     UPDATE_CHECK_TIMEOUT_MS: updateCheckTimeoutMs,
+    UPDATE_RUNNER_DIR: updateRunnerDir,
+    UPDATE_RUNNER_POLL_MS: updateRunnerPollMs,
+    UPDATE_RUNNER_STALE_MINUTES: updateRunnerStaleMinutes,
   });
 
   if (!parsed.success) {

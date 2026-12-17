@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  AlertTriangle,
   ArrowUpCircle,
   CheckCircle2,
   Clock,
@@ -9,8 +11,9 @@ import {
   RefreshCw,
   RotateCcw,
 } from 'lucide-react';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 import { useSubVault } from '../../context/SubVaultContext';
-import { apiRequest } from '../../services/apiClient';
+import { ApiClientError, apiRequest } from '../../services/apiClient';
 
 export type UpdateCheckReason =
   | 'not_configured'
@@ -47,6 +50,32 @@ export interface UpdateStatusDto {
   cached: boolean;
 }
 
+export type UpdateRunnerStateValue = 'idle' | 'running' | 'success' | 'failed' | 'rolled_back';
+
+export interface RunnerStateDto {
+  state: UpdateRunnerStateValue;
+  available: boolean;
+  reason?: 'runner_unavailable';
+  message: string | null;
+  requestedBy: string | null;
+  previousSha: string | null;
+  targetSha: string | null;
+  version: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  updatedAt: string | null;
+  logTail: string[];
+}
+
+interface ApplyUpdateAcceptedDto {
+  state: 'running';
+  targetSha: string | null;
+  requestedAt: string;
+}
+
+const POLL_INTERVAL_MS = 3000;
+const MAX_POLL_DURATION_MS = 30 * 60 * 1000;
+
 function formatDateTime(iso: string | null | undefined, locale: string): string {
   if (!iso) return '';
   const parsed = new Date(iso);
@@ -75,18 +104,40 @@ function formatCommitDate(iso: string | null | undefined, locale: string): strin
 }
 
 export const UpdateSection: React.FC = () => {
-  const { db, t } = useSubVault();
+  const { authUser, db, t } = useSubVault();
   const locale = db.settings.language === 'ar' ? 'ar' : 'en';
   const copy = t.settings.update;
+  const isSuperAdmin = authUser?.platformRole === 'super_admin';
 
   const [data, setData] = useState<UpdateStatusDto | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [requestError, setRequestError] = useState<string | null>(null);
 
+  const [runnerState, setRunnerState] = useState<RunnerStateDto | null>(null);
+  const [runnerLoading, setRunnerLoading] = useState<boolean>(isSuperAdmin);
+  const [confirmOpen, setConfirmOpen] = useState<boolean>(false);
+  const [applySubmitting, setApplySubmitting] = useState<boolean>(false);
+  const [applyNotice, setApplyNotice] = useState<{
+    tone: 'amber' | 'neutral' | 'red';
+    message: string;
+  } | null>(null);
+
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
+  const pollTimerRef = useRef<number | null>(null);
+  const pollStartedAtRef = useRef<number | null>(null);
   const fallbackErrorRef = useRef(copy.unknownBody);
   fallbackErrorRef.current = copy.unknownBody;
+
+  const isRunning = applySubmitting || runnerState?.state === 'running';
+  const isRunnerAvailable = runnerState?.available === true;
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
 
   const fetchUpdateStatus = useCallback(async () => {
     const seq = ++requestSeqRef.current;
@@ -107,14 +158,187 @@ export const UpdateSection: React.FC = () => {
     }
   }, []);
 
+  const fetchRunnerState = useCallback(async (): Promise<RunnerStateDto | null> => {
+    try {
+      const response = await apiRequest<{ data: RunnerStateDto }>('/api/v1/system/update/apply');
+      if (!mountedRef.current) return null;
+      setRunnerState(response.data);
+      return response.data;
+    } catch (err) {
+      if (!mountedRef.current) return null;
+      if (err instanceof ApiClientError && err.status === 503) {
+        setRunnerState({
+          state: 'idle',
+          available: false,
+          reason: 'runner_unavailable',
+          message: null,
+          requestedBy: null,
+          previousSha: null,
+          targetSha: null,
+          version: null,
+          startedAt: null,
+          finishedAt: null,
+          updatedAt: null,
+          logTail: [],
+        });
+      }
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     void fetchUpdateStatus();
+
+    if (isSuperAdmin) {
+      setRunnerLoading(true);
+      void fetchRunnerState().finally(() => {
+        if (mountedRef.current) {
+          setRunnerLoading(false);
+        }
+      });
+    } else {
+      setRunnerState(null);
+      setRunnerLoading(false);
+    }
+
     return () => {
       mountedRef.current = false;
       requestSeqRef.current += 1;
+      clearPollTimer();
     };
-  }, [fetchUpdateStatus]);
+  }, [clearPollTimer, fetchRunnerState, fetchUpdateStatus, isSuperAdmin]);
+
+  // Poll GET /api/v1/system/update/apply every 3s while state === 'running', pausing when hidden and stopping after 30 minutes
+  useEffect(() => {
+    if (!isSuperAdmin || runnerState?.state !== 'running') {
+      clearPollTimer();
+      pollStartedAtRef.current = null;
+      return;
+    }
+
+    if (pollStartedAtRef.current === null) {
+      pollStartedAtRef.current = Date.now();
+    }
+
+    let cancelled = false;
+
+    const scheduleNext = () => {
+      clearPollTimer();
+      if (cancelled || !mountedRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      const startedAt = pollStartedAtRef.current ?? Date.now();
+      if (Date.now() - startedAt >= MAX_POLL_DURATION_MS) {
+        return;
+      }
+
+      pollTimerRef.current = window.setTimeout(async () => {
+        pollTimerRef.current = null;
+        if (cancelled || !mountedRef.current) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          return;
+        }
+        if (Date.now() - startedAt >= MAX_POLL_DURATION_MS) {
+          return;
+        }
+
+        const next = await fetchRunnerState();
+        if (cancelled || !mountedRef.current) return;
+        if (next && next.state !== 'running') {
+          pollStartedAtRef.current = null;
+          return;
+        }
+        scheduleNext();
+      }, POLL_INTERVAL_MS);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        clearPollTimer();
+      } else if (!cancelled && mountedRef.current) {
+        scheduleNext();
+      }
+    };
+
+    scheduleNext();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    return () => {
+      cancelled = true;
+      clearPollTimer();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, [clearPollTimer, fetchRunnerState, isSuperAdmin, runnerState?.state]);
+
+  const handleConfirmUpdate = async () => {
+    setConfirmOpen(false);
+    if (!isSuperAdmin || isRunning || !isRunnerAvailable) return;
+
+    setApplySubmitting(true);
+    setApplyNotice(null);
+
+    try {
+      const response = await apiRequest<{ data: ApplyUpdateAcceptedDto }>(
+        '/api/v1/system/update/apply',
+        {
+          method: 'POST',
+          body: {},
+        }
+      );
+      if (!mountedRef.current) return;
+      pollStartedAtRef.current = Date.now();
+      setRunnerState((prev) => ({
+        state: 'running',
+        available: true,
+        message: null,
+        requestedBy: authUser?.id ?? prev?.requestedBy ?? null,
+        previousSha: prev?.previousSha ?? data?.current.commit ?? null,
+        targetSha: response.data.targetSha,
+        version: null,
+        startedAt: response.data.requestedAt,
+        finishedAt: null,
+        updatedAt: response.data.requestedAt,
+        logTail: [],
+      }));
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError && err.status === 409) {
+        setApplyNotice({ tone: 'amber', message: copy.alreadyRunning });
+        void fetchRunnerState();
+      } else if (err instanceof ApiClientError && err.status === 503) {
+        setApplyNotice({ tone: 'neutral', message: copy.runnerUnavailable });
+        setRunnerState((prev) => ({
+          state: prev?.state ?? 'idle',
+          available: false,
+          reason: 'runner_unavailable',
+          message: null,
+          requestedBy: null,
+          previousSha: null,
+          targetSha: null,
+          version: null,
+          startedAt: null,
+          finishedAt: null,
+          updatedAt: null,
+          logTail: [],
+        }));
+      } else {
+        setApplyNotice({
+          tone: 'red',
+          message: err instanceof Error ? err.message : copy.failed,
+        });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setApplySubmitting(false);
+      }
+    }
+  };
 
   const unknownMessage = (() => {
     if (!data || data.status !== 'unknown') return copy.unknownBody;
@@ -124,6 +348,7 @@ export const UpdateSection: React.FC = () => {
   })();
 
   const formattedCheckedAt = data ? formatDateTime(data.checkedAt, locale) : '';
+  const visibleLogLines = runnerState?.logTail ? runnerState.logTail.slice(-20) : [];
 
   return (
     <section className="rounded-2xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#141418] p-6 space-y-5">
@@ -144,7 +369,7 @@ export const UpdateSection: React.FC = () => {
 
         <button
           type="button"
-          disabled={loading}
+          disabled={loading || isRunning}
           onClick={() => void fetchUpdateStatus()}
           className="inline-flex h-9 items-center gap-1.5 self-start sm:self-auto rounded-xl border border-zinc-200 dark:border-white/[0.08] bg-zinc-50 dark:bg-[#1B1B21] px-3.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:border-[#8B5CF6]/50 disabled:opacity-60 transition-colors shrink-0"
         >
@@ -173,8 +398,9 @@ export const UpdateSection: React.FC = () => {
           </div>
           <button
             type="button"
+            disabled={isRunning}
             onClick={() => void fetchUpdateStatus()}
-            className="inline-flex h-8 items-center gap-1.5 self-start sm:self-auto rounded-xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#1B1B21] px-3 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:border-[#8B5CF6]/50 transition-colors shrink-0"
+            className="inline-flex h-8 items-center gap-1.5 self-start sm:self-auto rounded-xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#1B1B21] px-3 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:border-[#8B5CF6]/50 disabled:opacity-60 transition-colors shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             <span>{copy.retry}</span>
@@ -291,21 +517,140 @@ export const UpdateSection: React.FC = () => {
         </div>
       ) : null}
 
-      {/* Disabled Phase 1 update action */}
+      {/* Super-admin update runner progress / result blocks */}
+      {isSuperAdmin && (
+        <div className="space-y-3">
+          {applyNotice && (
+            <div
+              className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs ${
+                applyNotice.tone === 'amber'
+                  ? 'border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                  : applyNotice.tone === 'red'
+                    ? 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300'
+                    : 'border-zinc-200 dark:border-white/[0.08] bg-zinc-50 dark:bg-white/[0.02] text-zinc-600 dark:text-zinc-300'
+              }`}
+            >
+              <Info className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{applyNotice.message}</span>
+            </div>
+          )}
+
+          {isRunning && (
+            <div className="flex items-center gap-2.5 rounded-xl border border-[#8B5CF6]/30 bg-[#8B5CF6]/10 px-4 py-3 text-sm font-medium text-[#6D28D9] dark:text-[#C4B5FD]">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+              <span>{copy.running}</span>
+            </div>
+          )}
+
+          {!isRunning && runnerState?.state === 'success' && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-700 dark:text-emerald-400">
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                {runnerState.version && (
+                  <p className="font-semibold font-mono">{runnerState.version}</p>
+                )}
+                <p>{copy.reloadHint}</p>
+              </div>
+            </div>
+          )}
+
+          {!isRunning && runnerState?.state === 'rolled_back' && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-300">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{copy.rolledBack}</span>
+            </div>
+          )}
+
+          {!isRunning && runnerState?.state === 'failed' && (
+            <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 space-y-3 text-red-700 dark:text-red-300">
+              <div className="flex items-start gap-2.5 text-sm font-medium">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{copy.failed}</span>
+              </div>
+              {visibleLogLines.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-xs font-semibold text-red-700/90 dark:text-red-300/90">
+                    {copy.logTitle}
+                  </div>
+                  <pre className="max-h-60 overflow-auto rounded-lg border border-red-500/20 bg-zinc-950/90 p-3 font-mono text-xs leading-relaxed text-zinc-100 whitespace-pre-wrap break-words">
+                    {visibleLogLines.join('\n')}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Update action footer */}
       <div className="border-t border-zinc-100 dark:border-white/[0.06] pt-4 space-y-2">
-        <button
-          type="button"
-          disabled
-          aria-disabled="true"
-          className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl bg-[#7C3AED] px-4 text-xs font-semibold text-white opacity-50 cursor-not-allowed"
-        >
-          <ArrowUpCircle className="h-3.5 w-3.5" />
-          <span>{copy.updateNow}</span>
-        </button>
-        <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-          {copy.notWired}
-        </p>
+        {!isSuperAdmin ? (
+          <>
+            <button
+              type="button"
+              disabled
+              aria-disabled="true"
+              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl bg-[#7C3AED] px-4 text-xs font-semibold text-white opacity-50 cursor-not-allowed"
+            >
+              <ArrowUpCircle className="h-3.5 w-3.5" />
+              <span>{copy.updateNow}</span>
+            </button>
+            <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+              {copy.notWired}
+            </p>
+          </>
+        ) : runnerLoading ? (
+          <button
+            type="button"
+            disabled
+            aria-disabled="true"
+            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl bg-[#7C3AED] px-4 text-xs font-semibold text-white opacity-50 cursor-not-allowed"
+          >
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>{copy.updateNow}</span>
+          </button>
+        ) : isRunnerAvailable ? (
+          <button
+            type="button"
+            disabled={isRunning}
+            aria-disabled={isRunning ? 'true' : undefined}
+            onClick={() => setConfirmOpen(true)}
+            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl bg-[#7C3AED] px-4 text-xs font-semibold text-white hover:bg-[#6D28D9] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            {isRunning ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <ArrowUpCircle className="h-3.5 w-3.5" />
+            )}
+            <span>{copy.updateNow}</span>
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled
+              aria-disabled="true"
+              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl bg-[#7C3AED] px-4 text-xs font-semibold text-white opacity-50 cursor-not-allowed"
+            >
+              <ArrowUpCircle className="h-3.5 w-3.5" />
+              <span>{copy.updateNow}</span>
+            </button>
+            <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+              {copy.runnerUnavailable}
+            </p>
+          </>
+        )}
       </div>
+
+      <ConfirmDialog
+        open={confirmOpen}
+        title={copy.confirmTitle}
+        body={copy.confirmBody}
+        danger
+        confirmLabel={copy.confirmAction}
+        onCancel={() => setConfirmOpen(false)}
+        onConfirm={() => void handleConfirmUpdate()}
+      />
     </section>
   );
 };
