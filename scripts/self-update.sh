@@ -7,6 +7,7 @@ HEALTH_URL="${SUBVAULT_HEALTH_URL:-http://127.0.0.1:1721/api/v1/health/ready}"
 WEB_HEALTH_TIMEOUT="${SUBVAULT_HEALTH_TIMEOUT:-120}"
 BUILD_TIMEOUT="${SUBVAULT_BUILD_TIMEOUT:-1500}"
 COOLDOWN_SECONDS="${SUBVAULT_COOLDOWN_SECONDS:-300}"
+HEARTBEAT_INTERVAL="${SUBVAULT_HEARTBEAT_INTERVAL:-45}"
 REQUEST="$STATE_DIR/request.json"
 STATUS="$STATE_DIR/status.json"
 LOG="$STATE_DIR/update.log"
@@ -21,6 +22,15 @@ PREVIOUS=""
 TARGET=""
 REQUESTED_BY=""
 VERSION=""
+HEARTBEAT_PID=""
+stop_heartbeat() {
+  if [ -n "$HEARTBEAT_PID" ]; then
+    kill "$HEARTBEAT_PID" 2>/dev/null || true
+    wait "$HEARTBEAT_PID" 2>/dev/null || true
+    HEARTBEAT_PID=""
+  fi
+}
+trap stop_heartbeat EXIT INT TERM
 read_last_duration() {
   python3 - "$STATUS" <<'PY'
 import json, sys
@@ -31,6 +41,19 @@ try:
     if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
         print(int(round(val)))
 except Exception:
+    pass
+PY
+}
+read_cooldown_remaining() {
+  python3 - "$STATE_DIR/last-run" "$COOLDOWN_SECONDS" <<'PY'
+import math, os, sys, time
+path, cooldown = sys.argv[1], int(sys.argv[2])
+try:
+    mtime = os.path.getmtime(path)
+    rem = int(math.ceil(cooldown - (time.time() - mtime)))
+    if rem > 0:
+        print(rem)
+except OSError:
     pass
 PY
 }
@@ -78,9 +101,9 @@ data.update({
     "state": state,
     "message": message,
     "startedAt": started_at,
-    "finishedAt": now_iso if state in ("success", "failed", "rolled_back") else None,
+    "finishedAt": now_iso if state in ("success", "failed", "rolled_back", "skipped") else None,
     "updatedAt": now_iso,
-    "step": data.get("step") or env_or_none("STATUS_STEP"),
+    "step": data.get("step") if "step" in data else env_or_none("STATUS_STEP"),
     "stepIndex": data.get("stepIndex") if "stepIndex" in data else env_int_or_none("STATUS_STEP_INDEX"),
     "stepsTotal": data.get("stepsTotal") if "stepsTotal" in data else env_int_or_none("STATUS_STEPS_TOTAL"),
     "lastDurationSeconds": env_int_or_none("STATUS_LAST_DURATION"),
@@ -90,12 +113,24 @@ try:
 except OSError:
     log_lines = []
 data["logTail"] = log_lines
-tmp = path + ".tmp"
+tmp = f"{path}.{os.getpid()}.tmp"
 with open(tmp, "w", encoding="utf-8") as fh:
     json.dump(data, fh, indent=2)
 os.chmod(tmp, 0o664)
 os.replace(tmp, path)
 PY
+}
+start_heartbeat() {
+  local hb_msg="$1"
+  stop_heartbeat
+  (
+    exec 9>&-
+    while true; do
+      sleep "$HEARTBEAT_INTERVAL"
+      write_status running "$hb_msg"
+    done
+  ) &
+  HEARTBEAT_PID=$!
 }
 [ -d "$STATE_DIR" ] || { echo "state dir missing: $STATE_DIR" >&2; exit 1; }
 exec 9>"$STATE_DIR/lock"
@@ -104,19 +139,27 @@ if [ ! -f "$REQUEST" ]; then log "no request file"; exit 0; fi
 TARGET="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("targetSha") or "")' "$REQUEST")"
 REQUESTED_BY="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("requestedBy") or "")' "$REQUEST")"
 REQUESTED_BY="${REQUESTED_BY//[^A-Za-z0-9._@-]/}"
-rm -f "$REQUEST"
-if [ -n "$(find "$STATE_DIR" -name 'last-run' -newermt "-${COOLDOWN_SECONDS} seconds" 2>/dev/null)" ]; then
-  log "cooldown active; ignoring request"; exit 0
+LAST_DURATION_SECONDS="$(read_last_duration)"
+COOLDOWN_REMAINING="$(read_cooldown_remaining)"
+if [ -n "$COOLDOWN_REMAINING" ] && [ "$COOLDOWN_REMAINING" -gt 0 ]; then
+  STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  CURRENT_STEP=""
+  CURRENT_STEP_INDEX=""
+  log "cooldown active (${COOLDOWN_REMAINING}s remaining); skipping request"
+  write_status skipped "Update skipped because the cooldown is active (${COOLDOWN_REMAINING}s remaining)."
+  rm -f "$REQUEST"
+  exit 0
 fi
 touch "$STATE_DIR/last-run"
-LAST_DURATION_SECONDS="$(read_last_duration)"
 START_EPOCH="$(date +%s)"
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+STEPS_TOTAL=4
 CURRENT_STEP="fetching"
 CURRENT_STEP_INDEX=1
-cd "$REPO_DIR" || { write_status failed "repo directory missing"; exit 1; }
 log "update requested by ${REQUESTED_BY:-unknown} for ${TARGET:-origin/$BRANCH}"
 write_status running "fetching"
+rm -f "$REQUEST"
+cd "$REPO_DIR" || { write_status failed "repo directory missing"; exit 1; }
 git fetch --prune origin >>"$LOG" 2>&1 || { write_status failed "git fetch failed"; exit 1; }
 [ -n "$TARGET" ] || TARGET="$(git rev-parse "origin/$BRANCH")"
 if ! git merge-base --is-ancestor "$TARGET" "origin/$BRANCH"; then
@@ -146,11 +189,23 @@ wait_healthy() {
   done
   return 1
 }
+start_heartbeat "building"
+BUILD_OK=0
 if build_images; then
+  BUILD_OK=1
+fi
+stop_heartbeat
+if [ "$BUILD_OK" -eq 1 ]; then
   CURRENT_STEP="restarting"
   CURRENT_STEP_INDEX=3
   write_status running "restarting"
+  start_heartbeat "restarting"
+  RESTART_OK=0
   if restart_stack && wait_healthy; then
+    RESTART_OK=1
+  fi
+  stop_heartbeat
+  if [ "$RESTART_OK" -eq 1 ]; then
     VERSION="$(curl -fsS -m 5 "${HEALTH_URL%/ready}" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("version",""))' 2>/dev/null || true)"
     DURATION=$(( $(date +%s) - START_EPOCH ))
     if [ "$DURATION" -lt 0 ]; then DURATION=0; fi
@@ -163,13 +218,20 @@ if build_images; then
   fi
 fi
 log "health gate failed for $TARGET; rolling back to $PREVIOUS"
-CURRENT_STEP="restarting"
-CURRENT_STEP_INDEX=3
+STEPS_TOTAL=5
+CURRENT_STEP="rolling_back"
+CURRENT_STEP_INDEX=5
 write_status running "rolling back"
 git reset --hard "$PREVIOUS" >>"$LOG" 2>&1
 export APP_GIT_SHA="$PREVIOUS"
 export APP_VERSION="${APP_VERSION:-$(date -u +%Y.%m.%d)-$(git rev-parse --short "$PREVIOUS")}"
+start_heartbeat "rolling back"
+ROLLBACK_OK=0
 if build_images && restart_stack && wait_healthy; then
+  ROLLBACK_OK=1
+fi
+stop_heartbeat
+if [ "$ROLLBACK_OK" -eq 1 ]; then
   write_status rolled_back "update to $TARGET failed; back on $PREVIOUS"
   exit 1
 fi

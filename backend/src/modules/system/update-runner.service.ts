@@ -10,7 +10,8 @@ export type UpdateRunnerStateValue =
   | 'running'
   | 'success'
   | 'failed'
-  | 'rolled_back';
+  | 'rolled_back'
+  | 'skipped';
 
 export interface RunnerStateDto {
   state: UpdateRunnerStateValue;
@@ -56,7 +57,7 @@ const REQUEST_FILENAME = 'request.json';
 const REQUEST_TMP_FILENAME = 'request.json.tmp';
 
 const runnerStatusFileSchema = z.object({
-  state: z.enum(['idle', 'pending', 'running', 'success', 'failed', 'rolled_back']),
+  state: z.enum(['idle', 'pending', 'running', 'success', 'failed', 'rolled_back', 'skipped']),
   message: z.string().nullable().optional().default(null),
   requestedBy: z.string().nullable().optional().default(null),
   previousSha: z.string().nullable().optional().default(null),
@@ -252,7 +253,7 @@ export async function readRunnerState(
     const requestIsNewerThanStatus =
       statusMissing ||
       (!statusIsFreshRunning &&
-        (Number.isNaN(statusMs) || (!Number.isNaN(reqMs) && reqMs >= statusMs)));
+        (Number.isNaN(statusMs) || (!Number.isNaN(reqMs) && reqMs > statusMs)));
 
     if (requestIsNewerThanStatus) {
       return {

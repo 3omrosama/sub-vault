@@ -387,9 +387,13 @@ export const TRANSLATIONS = {
         stepBuilding: 'Building containers',
         stepRestarting: 'Restarting services',
         stepDone: 'Update complete',
+        stepRollingBack: 'Rolling back to previous version',
         stepCounter: 'Step {current} of {total}',
         elapsed: 'Elapsed',
         lastUpdateTook: 'Last update took {duration}',
+        skipped: 'Update skipped because the cooldown is active.',
+        skippedCooldown: 'Update skipped — cooldown is active ({remaining} remaining).',
+        takingLonger: 'This update is taking longer than usual — check update.log on the server.',
         duration: {
           connector: ' ',
           minute: {
@@ -914,9 +918,13 @@ export const TRANSLATIONS = {
         stepBuilding: 'جاري بناء الحاويات',
         stepRestarting: 'جاري إعادة تشغيل الخدمات',
         stepDone: 'اكتمل التحديث',
+        stepRollingBack: 'جاري الرجوع للإصدار السابق',
         stepCounter: 'الخطوة {current} من {total}',
         elapsed: 'الوقت المنقضي',
         lastUpdateTook: 'استغرق آخر تحديث {duration}',
+        skipped: 'تم تخطي التحديث لأن فترة التهدئة لا تزال نشطة.',
+        skippedCooldown: 'تم تخطي التحديث لأن فترة التهدئة نشطة — يمكنك المحاولة بعد {remaining}.',
+        takingLonger: 'التحديث يستغرق وقتًا أطول من المعتاد — راجع ملف update.log على السيرفر.',
         duration: {
           connector: ' و',
           minute: {
