@@ -1,0 +1,14 @@
+[Unit]
+Description=SubVault self-update (rebuild and restart the stack)
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=omar
+Group=omar
+SupplementaryGroups=docker
+Environment=UPDATE_STATE_DIR=/home/omar/SubVault/.update
+Environment=SUBVAULT_REPO_DIR=/home/omar/SubVault
+ExecStart=/home/omar/SubVault/scripts/self-update.sh
+TimeoutStartSec=2400
